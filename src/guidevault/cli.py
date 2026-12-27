@@ -10,7 +10,8 @@ from pathlib import Path
 from guidevault import __version__
 from guidevault.errors import GuidevaultError
 from guidevault.lint import lint_vault
-from guidevault.models import ApprovalAction, EvalExitCode, GuidanceCard
+from guidevault.models import ApprovalAction, EvalExitCode, GuidanceCard, GuidancePriority
+from guidevault.trace import review_invocation_trace
 from guidevault.vault import (
     append_approval,
     ensure_within_vault,
@@ -22,7 +23,6 @@ from guidevault.vault import (
 )
 
 _MILESTONE_STUBS: dict[str, str] = {
-    "trace": "issue #2 (M2 / T5: trace capture & Review Note seeder)",
     "compile": "issue #3 (M3 / T6: Review Note compiler)",
     "promote": "issue #3 (M3 / T6: human-gated Review Note promotion)",
     "eval": "issues #3 and #4 (M3 / T6 & M4 / T7: check & Domain Pack evaluator)",
@@ -127,6 +127,8 @@ def _cmd_lint(args: argparse.Namespace) -> int:
     vault_arg: str = args.vault_opt or args.vault_pos or "."
     extra_denylist: list[str] = list(args.denylist or [])
     report = lint_vault(Path(vault_arg), extra_denylist=extra_denylist)
+    for warning in report.warnings:
+        print(warning.format_diagnostic(), file=sys.stderr)
     if not report.ok:
         for violation in report.violations:
             print(violation.format_diagnostic(), file=sys.stderr)
@@ -136,7 +138,44 @@ def _cmd_lint(args: argparse.Namespace) -> int:
         )
         return int(EvalExitCode.FAIL)
 
-    print("guidevault lint: PASS (0 violations across all 5 fail-closed guards)")
+    if report.warnings:
+        print(
+            f"guidevault lint: PASS (0 violations, {len(report.warnings)} warning(s) "
+            "across all 5 fail-closed guards)"
+        )
+    else:
+        print("guidevault lint: PASS (0 violations across all 5 fail-closed guards)")
+    return int(EvalExitCode.PASS)
+
+
+def _cmd_trace_review(args: argparse.Namespace) -> int:
+    vault_root = Path(args.vault)
+    try:
+        priority = GuidancePriority(args.priority)
+        result = review_invocation_trace(
+            vault_root,
+            args.invocation_id,
+            slug=args.slug,
+            target_card_id=args.target_card_id,
+            title=args.title,
+            domain=args.domain,
+            tags=list(args.tag or []),
+            prompt_template=args.prompt_template,
+            applies_to=args.applies_to,
+            priority=priority,
+            source_retro=args.source_retro,
+            sweep_profile=args.sweep_profile,
+            extra_denylist=list(args.denylist or []),
+            overwrite=bool(args.overwrite),
+        )
+    except (GuidevaultError, OSError, ValueError) as exc:
+        print(f"guidevault trace review failed: {exc}", file=sys.stderr)
+        return int(EvalExitCode.ERROR)
+
+    print(
+        f"Generated Review Note {result.review_note_relpath} and static trace HTML "
+        f"{result.trace_html_relpath}"
+    )
     return int(EvalExitCode.PASS)
 
 
@@ -240,6 +279,88 @@ def build_parser() -> argparse.ArgumentParser:
         help="Additional clean-room denylist term (repeatable).",
     )
 
+    trace_parser = subparsers.add_parser(
+        "trace",
+        help="Inspect persisted traces and seed Obsidian Review Notes.",
+    )
+    trace_subparsers = trace_parser.add_subparsers(dest="trace_command", metavar="SUBCOMMAND")
+    trace_review_parser = trace_subparsers.add_parser(
+        "review",
+        help="Seed inbox/<slug>.md and static HTML state/traces/<invocation_id>.html.",
+    )
+    trace_review_parser.add_argument(
+        "invocation_id",
+        help="Persisted invocation_id to render and seed.",
+    )
+    trace_review_parser.add_argument(
+        "--vault",
+        default=".",
+        help="Guidance Vault root directory (default: current directory).",
+    )
+    trace_review_parser.add_argument(
+        "--slug",
+        default=None,
+        help="Output Review Note slug under inbox/<slug>.md.",
+    )
+    trace_review_parser.add_argument(
+        "--target-card-id",
+        default=None,
+        help="Target Guidance Card id for the Review Note.",
+    )
+    trace_review_parser.add_argument(
+        "--title",
+        default=None,
+        help="Human title for the Review Note.",
+    )
+    trace_review_parser.add_argument(
+        "--domain",
+        default=None,
+        help="Domain identifier for the Review Note.",
+    )
+    trace_review_parser.add_argument(
+        "--tag",
+        action="append",
+        default=[],
+        help="Review Note tag (repeatable).",
+    )
+    trace_review_parser.add_argument(
+        "--prompt-template",
+        default=None,
+        help="Parametric prompt template using {{param}} placeholders.",
+    )
+    trace_review_parser.add_argument(
+        "--applies-to",
+        default="*",
+        help="Agent name or glob pattern (default: '*').",
+    )
+    trace_review_parser.add_argument(
+        "--priority",
+        default="runbook",
+        choices=("policy", "runbook"),
+        help="Guidance Card priority tier (default: runbook).",
+    )
+    trace_review_parser.add_argument(
+        "--source-retro",
+        default=None,
+        help="Optional vault-relative source Incident Retro path or id.",
+    )
+    trace_review_parser.add_argument(
+        "--sweep-profile",
+        default=None,
+        help="Optional Sweep Profile name.",
+    )
+    trace_review_parser.add_argument(
+        "--denylist",
+        action="append",
+        default=[],
+        help="Additional clean-room redaction term (repeatable).",
+    )
+    trace_review_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow overwriting an existing inbox/<slug>.md file.",
+    )
+
     for command, milestone in _MILESTONE_STUBS.items():
         subparsers.add_parser(command, help=f"Scheduled in {milestone}.")
 
@@ -268,6 +389,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_approve_or_revoke(args, action=ApprovalAction.REVOKE)
     if command == "lint":
         return _cmd_lint(args)
+    if command == "trace":
+        trace_cmd: str | None = getattr(args, "trace_command", None)
+        if trace_cmd == "review":
+            return _cmd_trace_review(args)
+        print("Usage: guidevault trace review <invocation_id> [--vault <path>]", file=sys.stderr)
+        return int(EvalExitCode.ERROR)
 
     milestone = _MILESTONE_STUBS[command]
     print(

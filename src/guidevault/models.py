@@ -7,12 +7,15 @@ import json
 import re
 from datetime import datetime, timedelta
 from enum import IntEnum, StrEnum
-from typing import Any
+from pathlib import PurePosixPath
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 _STRICT_CONFIG = ConfigDict(frozen=True, extra="forbid")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
 def _empty_dict() -> dict[str, Any]:
@@ -24,6 +27,87 @@ def _require_non_empty_str(value: str, field_name: str) -> str:
     if not stripped:
         raise ValueError(f"{field_name} must be a non-empty string.")
     return stripped
+
+
+def validate_safe_identifier(value: str, field_name: str = "identifier") -> str:
+    """Validate a path-safe identifier (no slashes, traversal, spaces, or control chars)."""
+    stripped = _require_non_empty_str(value, field_name)
+    if ".." in stripped or not _SAFE_IDENTIFIER_RE.match(stripped):
+        raise ValueError(
+            f"{field_name} must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,127}}$ without '..': {value!r}"
+        )
+    return stripped
+
+
+def validate_trace_html_relpath(value: str) -> str:
+    """Validate a vault-relative POSIX path to state/traces/<invocation_id>.html."""
+    stripped = _require_non_empty_str(value, "trace_html")
+    if "\x00" in stripped or "\\" in stripped:
+        raise ValueError(f"trace_html contains disallowed characters: {value!r}")
+    if stripped.startswith("/") or _WINDOWS_DRIVE_RE.match(stripped):
+        raise ValueError(f"trace_html must be a vault-relative path: {value!r}")
+    raw_segments = stripped.split("/")
+    if any(seg in {"", ".", ".."} for seg in raw_segments):
+        raise ValueError(f"trace_html contains disallowed traversal or empty segment: {value!r}")
+    posix = PurePosixPath(stripped)
+    if (
+        len(posix.parts) != 3
+        or posix.parts[0] != "state"
+        or posix.parts[1] != "traces"
+        or not posix.parts[2].endswith(".html")
+    ):
+        raise ValueError(
+            f"trace_html must be a vault-relative path 'state/traces/<id>.html': {value!r}"
+        )
+    stem = posix.parts[2][:-5]
+    validate_safe_identifier(stem, "trace_html filename")
+    return stripped
+
+
+def _section_has_substantive_content(content: str) -> bool:
+    """Return True when a Review Note section has non-comment, non-placeholder content."""
+    without_html_comments = re.sub(r"<!--.*?-->", "", content, flags=re.DOTALL)
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for raw_line in without_html_comments.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        stripped = raw_line.strip()
+        if not in_fence:
+            fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
+            if fence_match is not None:
+                in_fence = True
+                fence_char = fence_match.group(1)[0]
+                fence_len = len(fence_match.group(1))
+                continue
+            if not stripped:
+                continue
+            normalized = stripped.lower()
+            if normalized in {
+                "-",
+                "*",
+                "- [ ]",
+                "* [ ]",
+                "none",
+                "n/a",
+                "na",
+                "optional",
+                "tbd",
+                "todo",
+            }:
+                continue
+            if normalized.startswith(("todo:", "- todo:", "* todo:", "tbd:", "- tbd:")):
+                continue
+            return True
+        else:
+            if stripped.startswith(fence_char * fence_len) and stripped.strip(fence_char) == "":
+                in_fence = False
+                continue
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.lower() in {"[]", "{}", "null", "none", "~"}:
+                continue
+            return True
+    return False
 
 
 def _validate_tags(value: tuple[str, ...]) -> tuple[str, ...]:
@@ -425,6 +509,146 @@ class CheckResult(BaseModel):
     details: dict[str, Any] = Field(default_factory=_empty_dict)
 
 
+class ReviewNoteFrontmatter(BaseModel):
+    """Strict YAML frontmatter schema for inbox/<slug>.md Review Notes."""
+
+    model_config = _STRICT_CONFIG
+
+    note_type: Literal["review_note"]
+    trace_id: str
+    target_card_id: str
+    title: str
+    domain: str
+    tags: tuple[str, ...]
+    status: GuidanceCardStatus
+    prompt_template: str
+    applies_to: str | tuple[str, ...] = "*"
+    priority: GuidancePriority = GuidancePriority.RUNBOOK
+    source_retro: str | None = None
+    trace_html: str | None = None
+    sweep_profile: str | None = None
+
+    @field_validator("trace_id", "target_card_id", "title", "domain", "prompt_template")
+    @classmethod
+    def _check_non_empty(cls, value: str, info: Any) -> str:
+        return _require_non_empty_str(value, str(info.field_name))
+
+    @field_validator("tags")
+    @classmethod
+    def _check_tags(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return _validate_tags(value)
+
+    @field_validator("applies_to")
+    @classmethod
+    def _check_applies_to(cls, value: str | tuple[str, ...]) -> str | tuple[str, ...]:
+        return _validate_applies_to(value)
+
+    @field_validator("source_retro", "sweep_profile")
+    @classmethod
+    def _check_optional_str(cls, value: str | None, info: Any) -> str | None:
+        if value is None:
+            return None
+        return _require_non_empty_str(value, str(info.field_name))
+
+    @field_validator("trace_html")
+    @classmethod
+    def _check_trace_html(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_trace_html_relpath(value)
+
+
+class ReviewNoteSection(BaseModel):
+    """Single parsed section from a 5-section Obsidian Review Note."""
+
+    model_config = _STRICT_CONFIG
+
+    heading: str
+    content: str
+    start_line: int
+    content_start_line: int
+    end_line: int
+
+    @property
+    def has_substantive_content(self) -> bool:
+        """Return True when section contains non-comment, non-placeholder content."""
+        return _section_has_substantive_content(self.content)
+
+
+class ReviewNoteSections(BaseModel):
+    """Ordered 5-section structure of an Obsidian Review Note."""
+
+    model_config = _STRICT_CONFIG
+
+    what_went_wrong: ReviewNoteSection
+    general_rule: ReviewNoteSection
+    property_invariants: ReviewNoteSection
+    dynamic_oracle: ReviewNoteSection
+    human_sign_off: ReviewNoteSection
+
+
+class ReviewNote(BaseModel):
+    """Plain-English 5-section Obsidian Review Note stored in inbox/."""
+
+    model_config = _STRICT_CONFIG
+
+    frontmatter: ReviewNoteFrontmatter
+    sections: ReviewNoteSections
+    body: str = ""
+    relative_path: str | None = None
+
+    @property
+    def has_minimum_checks(self) -> bool:
+        """Return True when >= 1 Property Invariant (Sec 3) or Dynamic Oracle (Sec 4) exists."""
+        return (
+            self.sections.property_invariants.has_substantive_content
+            or self.sections.dynamic_oracle.has_substantive_content
+        )
+
+    @property
+    def has_general_rule(self) -> bool:
+        """Return True when Section 2 (General rule) has substantive rule text."""
+        return self.sections.general_rule.has_substantive_content
+
+    @property
+    def is_promotion_ready(self) -> bool:
+        """Return True when Section 2 is non-empty and minimum check rule is satisfied."""
+        return self.has_general_rule and self.has_minimum_checks
+
+
+class InvocationTrace(BaseModel):
+    """Persisted, sanitized trace record for a single agent invocation in state/traces/."""
+
+    model_config = _STRICT_CONFIG
+
+    invocation_id: str
+    user_prompt: str = ""
+    agent_name: str = ""
+    domain: str = "general"
+    matched_cards: tuple[InjectedCardRef, ...] = ()
+    missing_card_ids: tuple[str, ...] = ()
+    guidance_block: str = ""
+    events: tuple[SanitizedTraceEvent, ...] = ()
+    audit_events: tuple[dict[str, Any], ...] = ()
+    session_state_empty: bool = True
+    session_state_keys: tuple[str, ...] = ()
+    defect_summary: str = ""
+    final_response: str | None = None
+    recorded_at_utc: str | None = None
+
+    @field_validator("invocation_id")
+    @classmethod
+    def _check_invocation_id(cls, value: str) -> str:
+        return validate_safe_identifier(value, "invocation_id")
+
+    @field_validator("recorded_at_utc")
+    @classmethod
+    def _check_recorded_at(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _validate_utc_iso8601(value)
+
+
 class SweepSlice(BaseModel):
     """Single synthetic parameter slice within a Sweep Profile."""
 
@@ -458,6 +682,11 @@ __all__ = [
     "IncidentRetro",
     "IncidentRetroFrontmatter",
     "InjectedCardRef",
+    "InvocationTrace",
+    "ReviewNote",
+    "ReviewNoteFrontmatter",
+    "ReviewNoteSection",
+    "ReviewNoteSections",
     "SanitizedTraceEvent",
     "SweepProfile",
     "SweepSlice",
@@ -465,4 +694,6 @@ __all__ = [
     "WorldFactFrontmatter",
     "compute_card_spec_hash",
     "normalize_markdown_body",
+    "validate_safe_identifier",
+    "validate_trace_html_relpath",
 ]
