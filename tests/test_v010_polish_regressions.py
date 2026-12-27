@@ -46,6 +46,21 @@ _SWEEP_WRAPPED = (
     "```\n"
 )
 
+_NEUTRAL_SWEEP_TOP_LEVEL = (
+    "```yaml\nname: areas\nslices:\n  - slice_id: east\n    params:\n      label: sample\n```\n"
+)
+
+_NEUTRAL_SWEEP_WRAPPED = (
+    "```yaml\n"
+    "sweep_profile:\n"
+    "  name: areas\n"
+    "  slices:\n"
+    "    - slice_id: east\n"
+    "      params:\n"
+    "        label: sample\n"
+    "```\n"
+)
+
 
 class _DummyOracleRunner:
     @property
@@ -324,67 +339,58 @@ def test_load_checks_spec_rejects_invalid_tolerance_as_compile_error(
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("section_slot", "label", "prose_body"),
-    [
-        ("sec2", "placeholder-text-plain", "Placeholder text must be rejected.\n"),
-        (
-            "sec2",
-            "placeholder-text-bulleted",
-            "- Placeholder text must be rejected when rendering invoices.\n",
-        ),
-        (
-            "sec2",
-            "placeholder-text-hyphenated-compound",
-            "Placeholder text-only outputs must be rejected.\n",
-        ),
-        ("sec2", "pending-control", "Pending orders must be excluded from the count.\n"),
-        ("sec2", "placeholder-values-control", "Placeholder values must be rejected.\n"),
-        ("sec3", "placeholder-text-plain", "Placeholder text must be rejected.\n"),
-        (
-            "sec3",
-            "placeholder-text-bulleted",
-            "- Placeholder text must be rejected when rendering invoices.\n",
-        ),
-        (
-            "sec3",
-            "placeholder-text-with-top-level-sweep",
-            _SWEEP_TOP_LEVEL + "\nPlaceholder text must be rejected.\n",
-        ),
-        (
-            "sec3",
-            "placeholder-text-with-wrapped-sweep",
-            _SWEEP_WRAPPED + "\n- Placeholder text must be rejected when rendering invoices.\n",
-        ),
-        ("sec3", "pending-control", "Pending orders must be excluded from the count.\n"),
-        ("sec3", "placeholder-values-control", "Placeholder values must be rejected.\n"),
-        ("sec4", "placeholder-text-plain", "Placeholder text must be rejected.\n"),
-        (
-            "sec4",
-            "placeholder-text-bulleted",
-            "- Placeholder text must be rejected when rendering invoices.\n",
-        ),
-        (
-            "sec4",
-            "placeholder-text-with-top-level-sweep",
-            _SWEEP_TOP_LEVEL + "\nPlaceholder text must be rejected.\n",
-        ),
-        (
-            "sec4",
-            "placeholder-text-with-wrapped-sweep",
-            _SWEEP_WRAPPED + "\n- Placeholder text must be rejected when rendering invoices.\n",
-        ),
-        ("sec4", "pending-control", "Pending orders must be excluded from the count.\n"),
-        ("sec4", "placeholder-values-control", "Placeholder values must be rejected.\n"),
-    ],
+_POSITIVE_PLACEHOLDER_RULES: tuple[tuple[str, str], ...] = (
+    ("placeholder-text-plain", "Placeholder text must be rejected."),
+    (
+        "placeholder-text-bulleted",
+        "- Placeholder text must be rejected when rendering invoices.",
+    ),
+    (
+        "placeholder-text-hyphenated-compound",
+        "Placeholder text-only outputs must be rejected.",
+    ),
+    (
+        "placeholder-text-parenthetical-rule",
+        "Placeholder text (e.g., N/A) must be rejected.",
+    ),
+    (
+        "placeholder-text-comma-clause-rule",
+        "Placeholder text, including TBD markers, must be rejected.",
+    ),
+    (
+        "placeholder-text-sql-comments-rule",
+        "Placeholder text in SQL comments must be stripped.",
+    ),
+    ("placeholder-values-control", "Placeholder values must be rejected."),
+    ("pending-control", "Pending orders must be excluded from the count."),
 )
+
+
+def _format_variant(line: str, variant: str) -> str:
+    bulleted = line if line.startswith(("-", "*", "+")) else f"- {line}"
+    if variant == "plain":
+        return f"{line}\n"
+    if variant == "bulleted":
+        return f"{bulleted}\n"
+    if variant == "top-level-sweep":
+        return f"{_NEUTRAL_SWEEP_TOP_LEVEL}\n{line}\n"
+    if variant == "wrapped-sweep":
+        return f"{_NEUTRAL_SWEEP_WRAPPED}\n{bulleted}\n"
+    raise AssertionError(f"Unknown variant: {variant}")
+
+
+@pytest.mark.parametrize("section_slot", ["sec2", "sec3", "sec4"])
+@pytest.mark.parametrize("variant", ["plain", "bulleted", "top-level-sweep", "wrapped-sweep"])
+@pytest.mark.parametrize(("label", "rule_line"), _POSITIVE_PLACEHOLDER_RULES)
 def test_placeholder_text_domain_rules_pass_across_sections_2_to_4_and_cli_lint(
     tmp_path: Path,
     section_slot: str,
+    variant: str,
     label: str,
-    prose_body: str,
+    rule_line: str,
 ) -> None:
-    vault = init_vault(tmp_path / f"vault_pos_{section_slot}_{label}")
+    prose_body = _format_variant(rule_line, variant)
+    vault = init_vault(tmp_path / f"vault_pos_{section_slot}_{variant}_{label}")
     sec2 = prose_body if section_slot == "sec2" else "Always exclude refunded orders.\n"
     sec3 = (
         prose_body
@@ -409,8 +415,93 @@ def test_placeholder_text_domain_rules_pass_across_sections_2_to_4_and_cli_lint(
     validate_minimum_checks(note)
     validate_promotion_readiness(note)
     report = lint_vault(vault)
-    assert report.ok is True, f"Unexpected lint violations for {section_slot}/{label}: {report}"
+    assert report.ok is True, (
+        f"Unexpected lint violations for {section_slot}/{variant}/{label}: {report}"
+    )
     assert cli_main(["lint", str(vault)]) == int(EvalExitCode.PASS)
+
+
+_ROUND1_B1_STUBS: tuple[tuple[str, str], ...] = (
+    ("r1-paren-tbd", "Placeholder text (TBD)"),
+    ("r1-mixed-case-paren-tbd-period", "pLaCeHoLdEr TeXt (tBd)."),
+    ("r1-semicolon-add-later", "placeholder text; add later"),
+    ("r1-question-mark", "placeholder text?"),
+    ("r1-unicode-ellipsis", "placeholder text\u2026"),
+    ("r1-trailing-comma", "placeholder text,"),
+    ("ellipsis-three-dots", "placeholder text..."),
+    ("bracket-todo", "placeholder text [TODO]"),
+    ("paren-fill-in", "placeholder text (fill in)"),
+    ("trailing-here", "placeholder text here"),
+    ("trailing-only", "placeholder text only"),
+    ("trailing-tbd", "placeholder text TBD"),
+    ("trailing-todo", "placeholder text todo"),
+    ("trailing-pending", "placeholder text pending"),
+    ("trailing-wip", "placeholder text wip"),
+    ("trailing-tba", "placeholder text tba"),
+    ("to-be-added", "placeholder text to be added"),
+    ("to-be-filled-in", "placeholder text to be filled in"),
+    ("to-be-determined", "placeholder text to be determined"),
+    ("to-be-completed", "placeholder text to be completed"),
+    ("for-now", "placeholder text for now"),
+    ("for-later", "placeholder text for later"),
+    ("for-future-check", "placeholder text for a future check"),
+    ("bare-trailing-dash", "placeholder text-"),
+    ("endash-fill", "placeholder text \u2013 fill in"),
+    ("emdash-fill", "placeholder text \u2014 fill in"),
+)
+
+
+@pytest.mark.parametrize("section_slot", ["sec2", "sec3", "sec4"])
+@pytest.mark.parametrize("variant", ["plain", "bulleted", "top-level-sweep", "wrapped-sweep"])
+@pytest.mark.parametrize(("label", "stub_line"), _ROUND1_B1_STUBS)
+def test_round1_b1_unfinished_placeholder_text_stubs_rejected_across_sections_2_to_4(
+    tmp_path: Path,
+    section_slot: str,
+    variant: str,
+    label: str,
+    stub_line: str,
+) -> None:
+    placeholder_body = _format_variant(stub_line, variant)
+    vault = init_vault(tmp_path / f"vault_b1_{section_slot}_{variant}_{label}")
+    sec2 = placeholder_body if section_slot == "sec2" else "Always exclude refunded orders.\n"
+    sec3 = (
+        placeholder_body
+        if section_slot == "sec3"
+        else (
+            "- Output excludes refunded orders.\n" if section_slot == "sec2" else "<!-- empty -->\n"
+        )
+    )
+    sec4 = placeholder_body if section_slot == "sec4" else "<!-- empty -->\n"
+    note_path = _write_review_note(
+        vault,
+        "b1_stub.md",
+        status="active",
+        sec2=sec2,
+        sec3=sec3,
+        sec4=sec4,
+    )
+
+    note = parse_review_note(
+        note_path.read_text(encoding="utf-8"),
+        source_label="inbox/b1_stub.md",
+    )
+    if section_slot == "sec2":
+        assert note.has_general_rule is False
+        assert note.has_minimum_checks is True
+    else:
+        assert note.has_general_rule is True
+        assert note.has_minimum_checks is False
+        with pytest.raises(ReviewNoteValidationError) as min_exc:
+            validate_minimum_checks(note)
+        assert min_exc.value.code == "REVIEW_NOTE_VALIDATION"
+
+    with pytest.raises(ReviewNoteValidationError) as prom_exc:
+        validate_promotion_readiness(note)
+    assert prom_exc.value.code == "REVIEW_NOTE_VALIDATION"
+
+    report = lint_vault(vault)
+    assert report.ok is False, f"Expected active lint failure for {section_slot}/{variant}/{label}"
+    assert cli_main(["lint", str(vault)]) == int(EvalExitCode.FAIL)
 
 
 @pytest.mark.parametrize(
@@ -427,7 +518,7 @@ def test_placeholder_text_domain_rules_pass_across_sections_2_to_4_and_cli_lint(
         ("placeholder-text-colon-fill", "placeholder text: fill in\n"),
         ("placeholder-text-dash-fill", "placeholder text - fill in\n"),
         ("placeholder-text-bullet-dash", "- placeholder text - add later\n"),
-        ("placeholder-text-emdash", "placeholder text — fill in\n"),
+        ("placeholder-text-emdash", "placeholder text \u2014 fill in\n"),
         ("placeholder-only", "- placeholder only\n"),
         ("placeholder-dash-add-later", "- placeholder - add later\n"),
         ("placeholder-colon-fill", "placeholder: fill in\n"),
@@ -438,20 +529,28 @@ def test_placeholder_text_domain_rules_pass_across_sections_2_to_4_and_cli_lint(
         ("checkbox-todo", "- [ ] TODO\n"),
     ],
 )
-@pytest.mark.parametrize("section_slot", ["sec3", "sec4"])
-def test_placeholder_stubs_remain_rejected_across_sections_3_and_4_and_cli_lint(
+@pytest.mark.parametrize("section_slot", ["sec2", "sec3", "sec4"])
+def test_placeholder_stubs_remain_rejected_across_sections_2_to_4_and_cli_lint(
     tmp_path: Path,
     label: str,
     placeholder_body: str,
     section_slot: str,
 ) -> None:
     vault = init_vault(tmp_path / f"vault_neg_{section_slot}_{label}")
-    sec3 = placeholder_body if section_slot == "sec3" else "<!-- empty -->\n"
+    sec2 = placeholder_body if section_slot == "sec2" else "Always exclude refunded orders.\n"
+    sec3 = (
+        placeholder_body
+        if section_slot == "sec3"
+        else (
+            "- Output excludes refunded orders.\n" if section_slot == "sec2" else "<!-- empty -->\n"
+        )
+    )
     sec4 = placeholder_body if section_slot == "sec4" else "<!-- empty -->\n"
     note_path = _write_review_note(
         vault,
         "stub_note.md",
         status="active",
+        sec2=sec2,
         sec3=sec3,
         sec4=sec4,
     )
@@ -460,10 +559,16 @@ def test_placeholder_stubs_remain_rejected_across_sections_3_and_4_and_cli_lint(
         note_path.read_text(encoding="utf-8"),
         source_label="inbox/stub_note.md",
     )
-    assert note.has_minimum_checks is False
-    with pytest.raises(ReviewNoteValidationError) as min_exc:
-        validate_minimum_checks(note)
-    assert min_exc.value.code == "REVIEW_NOTE_VALIDATION"
+    if section_slot == "sec2":
+        assert note.has_general_rule is False
+        assert note.has_minimum_checks is True
+    else:
+        assert note.has_general_rule is True
+        assert note.has_minimum_checks is False
+        with pytest.raises(ReviewNoteValidationError) as min_exc:
+            validate_minimum_checks(note)
+        assert min_exc.value.code == "REVIEW_NOTE_VALIDATION"
+
     with pytest.raises(ReviewNoteValidationError) as prom_exc:
         validate_promotion_readiness(note)
     assert prom_exc.value.code == "REVIEW_NOTE_VALIDATION"

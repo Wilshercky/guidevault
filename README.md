@@ -31,7 +31,7 @@ uv sync --frozen --extra text2sql --group dev
    - Sibling `GuidevaultAdkPlugin` (`BasePlugin`) registered ahead of frozen `tiergate[adk]==0.4.0` via `App(plugins=[guidevault_plugin, tiergate_plugin])`, injecting hash-verified **Guidance Card**s in `before_model_callback` without mutating `session.state`.
 
 2. **M2 — Sanitized Trace Capture, Static HTML Viewer & Review Note Seeder**
-   - `invocation_id`-keyed sanitized trace capture (`on_event_callback`) persisted to `state/traces/<invocation_id>.json` and `state/traces.jsonl`.
+   - `invocation_id`-keyed sanitized trace capture: `on_event_callback` buffers sanitized events in memory during an invocation; explicit `save_trace(...)` / `save_invocation_trace(...)` persists `state/traces/<invocation_id>.json`, and the trace loader reads `state/traces.jsonl` as a fallback when the per-invocation JSON file is absent.
    - CSP-hardened, self-contained static HTML trace viewer (`state/traces/<invocation_id>.html`) and deterministic 5-section Obsidian **Review Note** seeder (`inbox/<slug>.md`) enforcing minimum-check and promotion-readiness rules.
 
 3. **M3 — Deterministic Trace-to-Eval Compiler & Shared Eval Runner (`ADR-0003`)**
@@ -48,7 +48,7 @@ uv sync --frozen --extra text2sql --group dev
 
 ## End-to-End CLI Workflow
 
-Every subcommand and flag below is provided by `guidevault` (`guidevault --help`):
+Every subcommand and flag below is provided by `guidevault` (`guidevault --help`). Either activate the synced `.venv` (for example, `source .venv/bin/activate`) or prefix each `guidevault` command with `uv run --no-sync`:
 
 1. **Initialize a Guidance Vault** (or seed the synthetic Text2SQL demo vault when `[text2sql]` is installed):
 
@@ -81,7 +81,7 @@ Every subcommand and flag below is provided by `guidevault` (`guidevault --help`
    guidevault lint ./my-vault
    ```
 
-4. **Render a persisted trace and seed an Obsidian Review Note**:
+4. **Render a persisted trace and seed an Obsidian Review Note draft**:
 
    ```sh
    guidevault trace review <invocation_id> --vault ./my-vault --slug <slug> \
@@ -89,7 +89,15 @@ Every subcommand and flag below is provided by `guidevault` (`guidevault --help`
      --tag <tag> --prompt-template "<prompt with {{param}}>" --sweep-profile <profile>
    ```
 
-5. **Dry-run compile a Review Note, then promote it** (human-gated transition to `guidance/`, `retros/`, `state/approvals.jsonl`, and `evalsets/`):
+5. **Author the drafted Review Note in `inbox/<slug>.md`**:
+
+   Before compiling or promoting the seeded draft, edit `inbox/<slug>.md` to fill in:
+   - **Section 2 (`General rule`)**: the parametric, filter- and time-invariant operating rule.
+   - **Structured checks**: at least one fenced `yaml invariants` block in Section 3 and/or a fenced `yaml oracle` block in Section 4.
+   - **Sweep Profile**: a resolvable **Sweep Profile** in `world/sweeps/<name>.yaml`, an installed **Domain Pack**, or an inline fenced YAML block binding every `{{param}}` / `:param` placeholder.
+   - **Section 5 (`Human sign-off`)**: reviewer attribution and a checked `- [x]` confirmation.
+
+6. **Dry-run compile the authored Review Note, then promote it** (human-gated transition to `guidance/`, `retros/`, `state/approvals.jsonl`, and `evalsets/`):
 
    ```sh
    guidevault compile inbox/<slug>.md --vault ./my-vault --dry-run
@@ -103,7 +111,7 @@ Every subcommand and flag below is provided by `guidevault` (`guidevault --help`
    guidevault compile --all --vault ./my-vault [--sync-hash] [--dry-run]
    ```
 
-6. **Evaluate compiled evalsets** via offline JSONL replay (`--traces`) or an ADK `App` (`--app`):
+7. **Evaluate compiled evalsets** via offline JSONL replay (`--traces`) or an ADK `App` (`--app`):
 
    ```sh
    # Offline JSONL trace replay (zero network, zero API key)

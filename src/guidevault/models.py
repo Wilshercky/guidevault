@@ -76,7 +76,20 @@ def validate_trace_html_relpath(value: str) -> str:
 
 _LIST_PREFIX_RE = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
 _TASK_BOX_PREFIX_RE = re.compile(r"^\[[ xX]?\]\s*")
-_PLACEHOLDER_TEXT_STUB_RE = re.compile(r"^placeholder text(?:\s*:|\s+[-\u2013\u2014]|$)")
+_TRAILING_PLACEHOLDER_PUNCT_RE = re.compile(r"[\s.:;!,?\u2026]+$")
+_PLACEHOLDER_TEXT_STUB_RE = re.compile(
+    r"^placeholder text(?:"
+    r"$"
+    r"|\s*[:;]"
+    r"|\s+[-\u2013\u2014]"
+    r"|[-\u2013\u2014](?:\s|$|[-\u2013\u2014])"
+    r"|(?:\s*(?:\([^()]*\)|\[[^\[\]]*\]))+$"
+    r"|\s+(?:here|only|tbd|todo|pending|wip|tba)$"
+    r"|\s+to\s+be\s+(?:added|filled(?:\s+in)?|determined|completed)$"
+    r"|\s+for\s+(?:now|later)$"
+    r"|\s+for\s+a\s+future\b"
+    r")"
+)
 _PLACEHOLDER_STANDALONE: frozenset[str] = frozenset(
     {
         "none",
@@ -135,7 +148,7 @@ def _is_placeholder_text(text: str) -> bool:
     if not cleaned:
         return True
     lowered = cleaned.lower()
-    stripped_punct = lowered.rstrip(".:;!").strip()
+    stripped_punct = _TRAILING_PLACEHOLDER_PUNCT_RE.sub("", lowered).strip()
     if stripped_punct in _PLACEHOLDER_STANDALONE:
         return True
     if _PLACEHOLDER_TEXT_STUB_RE.match(stripped_punct):
