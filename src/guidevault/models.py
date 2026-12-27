@@ -76,6 +76,7 @@ def validate_trace_html_relpath(value: str) -> str:
 
 _LIST_PREFIX_RE = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
 _TASK_BOX_PREFIX_RE = re.compile(r"^\[[ xX]?\]\s*")
+_PLACEHOLDER_TEXT_STUB_RE = re.compile(r"^placeholder text(?:\s*:|\s+[-\u2013\u2014]|$)")
 _PLACEHOLDER_STANDALONE: frozenset[str] = frozenset(
     {
         "none",
@@ -90,6 +91,7 @@ _PLACEHOLDER_STANDALONE: frozenset[str] = frozenset(
         "pending signoff",
         "pending approval",
         "placeholder",
+        "placeholder text",
         "fixme",
         "wip",
     }
@@ -106,7 +108,6 @@ _PLACEHOLDER_PREFIXES: tuple[str, ...] = (
     "placeholder -",
     "placeholder check",
     "placeholder rule",
-    "placeholder text",
     "placeholder only",
     "pending:",
     "n/a:",
@@ -134,8 +135,10 @@ def _is_placeholder_text(text: str) -> bool:
     if not cleaned:
         return True
     lowered = cleaned.lower()
-    stripped_punct = lowered.rstrip(".:;!")
+    stripped_punct = lowered.rstrip(".:;!").strip()
     if stripped_punct in _PLACEHOLDER_STANDALONE:
+        return True
+    if _PLACEHOLDER_TEXT_STUB_RE.match(stripped_punct):
         return True
     return lowered.startswith(_PLACEHOLDER_PREFIXES)
 
@@ -905,6 +908,13 @@ class DynamicOracleSpec(BaseModel):
     @classmethod
     def _check_non_empty(cls, value: str, info: Any) -> str:
         return _require_non_empty_str(value, str(info.field_name))
+
+    @field_validator("tolerance", mode="before")
+    @classmethod
+    def _reject_bool_tolerance(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(f"tolerance must be a finite float >= 0.0, not bool ({value!r})")
+        return value
 
     @field_validator("tolerance")
     @classmethod

@@ -1,0 +1,212 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+env:
+  GEMINI_API_KEY: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Verify release tag matches pyproject.toml version
+        run: |
+          uv run --no-project python - <<'PY'
+          import os
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          version = tomllib.loads(
+              Path("pyproject.toml").read_text(encoding="utf-8")
+          )["project"]["version"]
+          expected = f"v{version}"
+          actual = os.environ.get("GITHUB_REF_NAME", "")
+          if actual != expected:
+              sys.exit(
+                  f"Release tag mismatch: GITHUB_REF_NAME={actual!r} != expected {expected!r}"
+              )
+          print(f"Verified release tag matches pyproject.toml: {actual}")
+          PY
+
+      - name: Core-only install check (no sqlglot, lazy google.adk)
+        run: |
+          uv sync --frozen --no-extra text2sql
+          uv run --no-sync python -c "import importlib.util, sys, guidevault; assert importlib.util.find_spec('sqlglot') is None; assert 'google.adk' not in sys.modules"
+
+      - name: Full dev + text2sql offline gate
+        run: |
+          uv sync --frozen --extra text2sql --group dev
+          make check
+
+      - name: Build wheel and sdist
+        run: uv build
+
+      - name: Inspect built wheel and sdist metadata and contents
+        run: |
+          uv run --no-project python - <<'PY'
+          import configparser
+          import email.parser
+          import re
+          import tarfile
+          import tomllib
+          import zipfile
+          from pathlib import Path
+
+          FORBIDDEN_DB_SUFFIXES = {".sqlite", ".sqlite3", ".db"}
+          expected_version = tomllib.loads(
+              Path("pyproject.toml").read_text(encoding="utf-8")
+          )["project"]["version"]
+
+          wheels = sorted(Path("dist").glob("*.whl"))
+          sdists = sorted(Path("dist").glob("*.tar.gz"))
+          assert len(wheels) == 1, f"Expected 1 wheel in dist/, found {wheels}"
+          assert len(sdists) == 1, f"Expected 1 sdist in dist/, found {sdists}"
+
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+              bad_db = [n for n in names if Path(n).suffix.lower() in FORBIDDEN_DB_SUFFIXES]
+              assert not bad_db, f"Forbidden DB artifact(s) in wheel: {bad_db}"
+
+              metadata_files = [n for n in names if n.endswith(".dist-info/METADATA")]
+              license_files = [
+                  n for n in names if ".dist-info/" in n and Path(n).name == "LICENSE"
+              ]
+              ep_files = [n for n in names if n.endswith(".dist-info/entry_points.txt")]
+
+              assert len(metadata_files) == 1, f"Missing METADATA in wheel: {names}"
+              assert "guidevault/py.typed" in names, "Missing guidevault/py.typed in wheel"
+              assert license_files, f"Missing LICENSE in wheel dist-info: {names}"
+              assert len(ep_files) == 1, f"Missing entry_points.txt in wheel: {names}"
+
+              raw_meta = zf.read(metadata_files[0]).decode("utf-8")
+              msg = email.parser.Parser().parsestr(raw_meta)
+              assert msg.get("Version") == expected_version, (
+                  f"Wheel Version={msg.get('Version')!r} != {expected_version!r}"
+              )
+
+              provides_extras = [e.strip().lower() for e in msg.get_all("Provides-Extra", [])]
+              assert "eval" not in provides_extras, f"Unexpected eval extra: {provides_extras}"
+
+              saw_sqlglot = False
+              for req in msg.get_all("Requires-Dist", []):
+                  lowered = req.lower()
+                  assert "google-adk[eval]" not in lowered, f"Forbidden google-adk[eval]: {req!r}"
+                  assert not re.search(r"""extra\s*==\s*['"]eval['"]""", lowered), (
+                      f"Forbidden eval extra requirement: {req!r}"
+                  )
+                  if "sqlglot" in lowered:
+                      saw_sqlglot = True
+                      assert re.search(r"""extra\s*==\s*['"]text2sql['"]""", lowered), (
+                          f"sqlglot must only appear as extra == 'text2sql', got: {req!r}"
+                      )
+              assert saw_sqlglot, "Expected optional sqlglot requirement under text2sql extra"
+
+              ep_parser = configparser.ConfigParser()
+              ep_parser.read_string(zf.read(ep_files[0]).decode("utf-8"))
+              assert ep_parser.get("console_scripts", "guidevault") == "guidevault.cli:main"
+              assert (
+                  ep_parser.get("guidevault.domain_packs", "text2sql")
+                  == "guidevault.packs.text2sql:get_domain_pack"
+              )
+
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              members = [m.name for m in tf.getmembers() if m.isfile()]
+              bad_db = [n for n in members if Path(n).suffix.lower() in FORBIDDEN_DB_SUFFIXES]
+              assert not bad_db, f"Forbidden DB artifact(s) in sdist: {bad_db}"
+
+              prefix = f"guidevault-{expected_version}"
+              for required in ("PKG-INFO", "LICENSE", "README.md", "pyproject.toml"):
+                  expected_member = f"{prefix}/{required}"
+                  assert expected_member in members, (
+                      f"Missing {expected_member!r} in sdist {sdists[0].name}"
+                  )
+
+          print(
+              f"Verified wheel {wheels[0].name} and sdist {sdists[0].name} "
+              "(METADATA, py.typed, LICENSE, entry_points, sqlglot extra-only, zero DB blobs)"
+          )
+          PY
+
+      - name: Smoke-install built core wheel into clean venv
+        run: |
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          uv venv "$SMOKE_DIR/venv" --python 3.12
+          uv pip install --python "$SMOKE_DIR/venv/bin/python" dist/*.whl
+          "$SMOKE_DIR/venv/bin/guidevault" --help > /dev/null
+          "$SMOKE_DIR/venv/bin/python" - <<'PY'
+          import importlib.metadata
+          import importlib.util
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          import guidevault
+          from guidevault.errors import MissingDomainPackError
+          from guidevault.registry import DomainPackRegistry
+
+          expected_version = tomllib.loads(
+              Path("pyproject.toml").read_text(encoding="utf-8")
+          )["project"]["version"]
+          assert guidevault.__version__ == expected_version, (
+              guidevault.__version__,
+              expected_version,
+          )
+          assert importlib.metadata.version("guidevault") == expected_version
+          assert importlib.util.find_spec("sqlglot") is None
+          assert "google.adk" not in sys.modules
+
+          registry = DomainPackRegistry()
+          try:
+              registry.get_pack("text2sql")
+          except MissingDomainPackError as exc:
+              assert exc.code == "MISSING_DOMAIN_PACK", exc.code
+          else:
+              raise AssertionError("Expected MISSING_DOMAIN_PACK when sqlglot extra is absent")
+
+          print(
+              f"Smoke-installed core guidevault {guidevault.__version__} cleanly "
+              "(zero sqlglot, lazy google.adk, MISSING_DOMAIN_PACK verified)"
+          )
+          PY
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/guidevault
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dists
+          path: dist/
+
+      - name: Publish distributions to PyPI via OIDC Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
