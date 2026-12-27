@@ -1,0 +1,5 @@
+# Isolate the Text2SQL Domain Pack and re-execute SQLite Dynamic Oracles
+
+Status: accepted
+
+To prove the `DomainPack` contract without pulling SQL parsing or fixture logic into domain-agnostic core `guidevault`, the reference Text2SQL pack ships as an optional extra (`guidevault[text2sql]`) under `src/guidevault/packs/text2sql/`, discovered via the `guidevault.domain_packs` entry-point group and protected by a CI AST import-isolation gate forbidding core modules from importing `sqlglot`, `sqlite3`, or `guidevault.packs.*`. Rather than committing binary `.sqlite` files or trusting captured tool payloads, the pack builds `acme_commerce.sqlite` deterministically in pure Python and executes both candidate SQL and parameterized oracle SQL inside a 4-layer read-only SQLite sandbox (`sqlglot` single-`SELECT` AST gate, URI `mode=ro` + `PRAGMA query_only = ON`, `set_authorizer` allowlist, and step-timeout/row-cap guards), enabling zero-key perturbed-seed CI verification that catches stale payloads and hidden non-parametric shortcuts.

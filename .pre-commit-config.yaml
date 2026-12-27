@@ -1,0 +1,28 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        entry: uv run --no-sync ruff check .
+        language: system
+        pass_filenames: false
+      - id: ruff-format-check
+        name: ruff format --check
+        entry: uv run --no-sync ruff format --check .
+        language: system
+        pass_filenames: false
+      - id: pyright
+        name: pyright (strict)
+        entry: uv run --no-sync pyright
+        language: system
+        pass_filenames: false
+      - id: check-imports
+        name: AST import isolation & lockfile check
+        entry: uv run --no-sync python scripts/check_imports.py
+        language: system
+        pass_filenames: false
+      - id: check-cleanroom
+        name: clean-room hygiene check
+        entry: uv run --no-sync python scripts/check_cleanroom.py
+        language: system
+        pass_filenames: false
