@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping, Sequence
+import threading
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, BinaryIO, cast
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    _fcntl = None  # type: ignore[assignment]
 
 import yaml
 from pydantic import ValidationError
@@ -340,6 +347,39 @@ def load_incident_retros(vault_root: Path | str) -> tuple[IncidentRetro, ...]:
     return tuple(sorted(retros, key=lambda r: r.id))
 
 
+_LEDGER_LOCKS_GUARD = threading.Lock()
+_LEDGER_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _get_ledger_thread_lock(ledger_path: Path) -> threading.Lock:
+    key = ledger_path.resolve(strict=False)
+    with _LEDGER_LOCKS_GUARD:
+        lock = _LEDGER_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _LEDGER_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def _locked_ledger_file(ledger_path: Path, *, mode: str) -> Generator[BinaryIO, None, None]:
+    """Acquire per-path thread lock and POSIX advisory flock over the ledger fd."""
+    thread_lock = _get_ledger_thread_lock(ledger_path)
+    is_exclusive = "+" in mode or "w" in mode or "a" in mode
+    with thread_lock, ledger_path.open(mode) as fh:
+        binary_fh = cast(BinaryIO, fh)
+        if _fcntl is not None:
+            lock_op = _fcntl.LOCK_EX if is_exclusive else _fcntl.LOCK_SH
+            _fcntl.flock(binary_fh.fileno(), lock_op)
+        try:
+            yield binary_fh
+        finally:
+            if is_exclusive:
+                binary_fh.flush()
+            if _fcntl is not None:
+                _fcntl.flock(binary_fh.fileno(), _fcntl.LOCK_UN)
+
+
 def _split_physical_jsonl_lines(raw_text: str) -> list[str]:
     """Split JSONL text strictly on physical LF boundaries (never Unicode U+2028/U+2029)."""
     if raw_text == "":
@@ -353,15 +393,12 @@ def _split_physical_jsonl_lines(raw_text: str) -> list[str]:
     return [line[:-1] if line.endswith("\r") else line for line in trimmed.split("\n")]
 
 
-def load_approvals(vault_root: Path | str) -> tuple[ApprovalRecord, ...]:
-    """Read append-only state/approvals.jsonl, failing closed on any malformed line."""
-    root = Path(vault_root)
-    ledger_path = root / APPROVALS_REL_PATH
-    if not ledger_path.exists() and not ledger_path.is_symlink():
-        return ()
-
-    ensure_within_vault(root, ledger_path)
-    raw_text = ledger_path.read_bytes().decode("utf-8")
+def _parse_approvals_bytes(raw_bytes: bytes) -> tuple[ApprovalRecord, ...]:
+    """Decode and strictly validate physical JSONL Approval Records."""
+    try:
+        raw_text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise TamperOrUnapprovedError(f"state/approvals.jsonl: invalid UTF-8: {exc}") from exc
     if raw_text == "":
         return ()
 
@@ -392,6 +429,19 @@ def load_approvals(vault_root: Path | str) -> tuple[ApprovalRecord, ...]:
     return tuple(records)
 
 
+def load_approvals(vault_root: Path | str) -> tuple[ApprovalRecord, ...]:
+    """Read append-only state/approvals.jsonl, failing closed on any malformed line."""
+    root = Path(vault_root)
+    ledger_path = root / APPROVALS_REL_PATH
+    if not ledger_path.exists() and not ledger_path.is_symlink():
+        return ()
+
+    resolved_ledger = ensure_within_vault(root, ledger_path)
+    with _locked_ledger_file(resolved_ledger, mode="rb") as fh:
+        raw_bytes = fh.read()
+    return _parse_approvals_bytes(raw_bytes)
+
+
 def latest_approvals(records: Sequence[ApprovalRecord]) -> dict[str, ApprovalRecord]:
     """Return authoritative latest Approval Record per card_id."""
     latest: dict[str, ApprovalRecord] = {}
@@ -410,23 +460,14 @@ def append_approval(
     note: str = "",
     approved_at_utc: str | None = None,
 ) -> ApprovalRecord:
-    """Validate existing ledger fail-closed, then append a validated Approval Record."""
+    """Serialize validate -> inspect trailing LF -> append across threads and processes."""
     root = Path(vault_root)
     state_dir = root / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
     ensure_within_vault(root, state_dir)
 
     ledger_path = root / APPROVALS_REL_PATH
-    ensure_within_vault(root, ledger_path)
-
-    # Validate existing ledger fail-closed before appending anything.
-    load_approvals(root)
-
-    needs_leading_lf = False
-    if ledger_path.exists():
-        existing_bytes = ledger_path.read_bytes()
-        if existing_bytes and not existing_bytes.endswith(b"\n"):
-            needs_leading_lf = True
+    resolved_ledger = ensure_within_vault(root, ledger_path)
 
     timestamp = approved_at_utc or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     record = ApprovalRecord(
@@ -437,10 +478,18 @@ def append_approval(
         action=action,
         note=note,
     )
-    prefix = "\n" if needs_leading_lf else ""
-    serialized = f"{prefix}{record.model_dump_json()}\n"
-    with ledger_path.open("a", encoding="utf-8", newline="\n") as fh:
-        fh.write(serialized)
+
+    with _locked_ledger_file(resolved_ledger, mode="a+b") as fh:
+        fh.seek(0)
+        existing_bytes = fh.read()
+        # Validate current on-disk ledger fail-closed under the exclusive lock.
+        _parse_approvals_bytes(existing_bytes)
+
+        needs_leading_lf = bool(existing_bytes) and not existing_bytes.endswith(b"\n")
+        prefix = b"\n" if needs_leading_lf else b""
+        payload = prefix + record.model_dump_json().encode("utf-8") + b"\n"
+        fh.seek(0, os.SEEK_END)
+        fh.write(payload)
         fh.flush()
     return record
 

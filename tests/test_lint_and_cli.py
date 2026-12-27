@@ -457,6 +457,25 @@ def test_b4_approve_refuses_cards_failing_lint_guards_without_modifying_ledger(
             "| high | 15 | 3 |\n"
             "| low | 120 | 1 |\n",
         ),
+        (
+            "policy-tier-table-with-currency-cells",
+            "| tier | min_order_usd | max_order_usd | shipping_policy |\n"
+            "| --- | --- | --- |\n"
+            "| standard | $1,000 | $2,000 | free |\n"
+            "| enterprise | $2,000 | $10,000 | express |\n",
+        ),
+        (
+            "minimum-order-total-free-shipping",
+            "Apply a minimum order total of $1,000 for free shipping.\n",
+        ),
+        (
+            "minimum-order-total-equals-threshold",
+            "Orders with minimum order total = $1,000 qualify for free shipping.\n",
+        ),
+        (
+            "minimum-order-total-is-threshold",
+            "The minimum order total is $1,000 for free shipping.\n",
+        ),
     ],
 )
 def test_n2_parametric_scanner_allows_policy_thresholds_and_tier_tables(
@@ -487,6 +506,25 @@ def test_n2_parametric_scanner_allows_policy_thresholds_and_tier_tables(
             "| --- | --- |\n"
             "| Acme Corp | $48,200 |\n"
             "| Globex Inc | $31,400 |\n",
+        ),
+        (
+            "regional-conversion-rate-table",
+            "| region | conversion_rate | repeat_rate |\n"
+            "| --- | --- | --- |\n"
+            "| EMEA | 4.2% | 12.1% |\n"
+            "| NA | 5.1% | 14.0% |\n",
+        ),
+        (
+            "regional-conversion-rate-inline",
+            "Regional conversion rates: NA: 5.1%, EMEA: 4.2%.\n",
+        ),
+        (
+            "regional-conversion-rate-pipe-line",
+            "EMEA | 4.2% | 12.1%\n",
+        ),
+        (
+            "regional-conversion-rate-bullet-list",
+            "Regional conversion snapshot:\n- EMEA: 4.2%\n- NA: 5.1%\n",
         ),
     ],
 )

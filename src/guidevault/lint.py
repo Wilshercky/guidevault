@@ -68,14 +68,30 @@ _VOLATILE_CURRENCY_RE = re.compile(
 )
 _VOLATILE_TOTAL_ASSERTION_RE = re.compile(
     r"\b(?:total|sum|revenue|gmv|arr|mrr|balance|net\s+sales|gross\s+sales)\b"
-    r"[^.\n]{0,35}\b(?:is|was|equals|=)\s*[$€£]?\s*(\d[\d,]*(?:\.\d+)?)\b",
+    r"[^.\n]{0,35}(?:\b(?:is|was|equals)\b|=)\s*[$€£]?\s*(\d[\d,]*(?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
+_THRESHOLD_QUALIFIER_BEFORE_TOTAL_RE = re.compile(
+    r"\b(?:minimum|min|maximum|max|threshold|cap|capped|limit|eligibility|shipping)\b"
+    r"[^.\n]{0,25}\b(?:total|sum|order|amount|value|spend)\b",
     re.IGNORECASE,
 )
 _THRESHOLD_CONTEXT_RE = re.compile(
     r"(?:>=|<=|>|<|\b(?:above|below|over|under|exceeding|exceeds|at\s+least|at\s+most|"
     r"up\s+to|minimum|min|maximum|max|cap|capped\s+at|limit|threshold|tier|bracket|"
-    r"floor|ceiling|requires?\s+approval|qualif(?:y|ies)\s+for|free\s+shipping|sla)\b)",
+    r"floor|ceiling|requires?\s+approval|qualif(?:y|ies)\s+for|free\s+shipping|"
+    r"shipping\s+threshold|eligible\s+for|sla|discount|tax|fee|tolerance|between)\b)",
     re.IGNORECASE,
+)
+_SNAPSHOT_RESULT_CUE_RE = re.compile(
+    r"\b(?:q[1-4]|fy\s*\d{2,4}|20\d{2}|was|were|actual|expected\s+(?:total|revenue|output|"
+    r"result|quarterly)|for\s+(?:emea|apac|amer|na|latam|us|eu|uk|north\s+america|europe))\b",
+    re.IGNORECASE,
+)
+_PERCENT_LITERAL_RE = re.compile(r"\b\d+(?:\.\d+)?%")
+_ENTITY_PCT_LINE_RE = re.compile(
+    r"^\s*(?:[-*]|\d+[.)])?\s*[A-Z][A-Za-z0-9 _-]{1,40}\s*(?:[:|]|[-\u2013\u2014])\s*"
+    r"\d+(?:\.\d+)?%"
 )
 _RANKED_LIST_LINE_RE = re.compile(
     r"^\s*\d+[.)]\s+[A-Z][^\n]{1,60}"
@@ -88,15 +104,19 @@ _RANKED_TOP_N_INLINE_RE = re.compile(
 _TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$")
 _TABLE_NUMERIC_CELL_RE = re.compile(r"^\s*[$€£]?\s*-?\d[\d,]*(?:\.\d+)?%?\s*$")
 _POLICY_TABLE_HEADER_RE = re.compile(
-    r"\b(?:tier|sla|threshold|limit|limits|min|max|cap|window|days|hours|minutes|seconds|"
-    r"timeout|retry|retries|rate|percent|pct|rule|status|level|severity|priority|bucket|"
-    r"bracket|cutoff|fee|discount|plan|approval|quota|budget)\b",
+    r"\b(?:tier|sla|threshold|limit|limits|min|minimum|max|maximum|cap|window|days|hours|"
+    r"minutes|seconds|timeout|retry|retries|rule|status|level|severity|priority|bucket|"
+    r"bracket|cutoff|fee|discount|plan|approval|quota|budget|eligibility|shipping|"
+    r"policy|min_order|max_order|order_threshold|tax_rate|discount_rate|commission_rate|"
+    r"fee_rate)\b",
     re.IGNORECASE,
 )
 _SNAPSHOT_TABLE_HEADER_RE = re.compile(
-    r"\b(?:customer|client|account|product|merchant|vendor|store|company|rank|revenue|sales|"
+    r"\b(?:region|country|market|territory|segment|channel|quarter|month|year|date|period|"
+    r"customer|client|account|product|merchant|vendor|store|company|rank|revenue|sales|"
     r"gmv|total_revenue|net_revenue|gross_revenue|arr|mrr|profit|spend|actual|expected_output|"
-    r"expected_result|balance)\b",
+    r"expected_result|balance|conversion|conversion_rate|repeat_rate|retention|churn|"
+    r"ctr|cvr|aov|ltv|clicks|impressions|visits|sessions|orders|units|volume|score)\b",
     re.IGNORECASE,
 )
 _PINNED_SNAPSHOT_KEY_RE = re.compile(
@@ -200,11 +220,82 @@ def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
     rel = card.relative_path or f"guidance/{card.id}.md"
     lines = card.body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
+    # Pass 1: Classify whole Markdown tables BEFORE scanning individual currency/numeric cells.
+    policy_table_lines: set[int] = set()
+    snapshot_table_lines: set[int] = set()
+    idx = 0
+    while idx + 1 < len(lines):
+        if "|" in lines[idx] and _TABLE_SEP_RE.match(lines[idx + 1]):
+            header_line = lines[idx]
+            table_start = idx + 1  # 1-based line number
+            numeric_rows = 0
+            multi_pct_rows = 0
+            row_idx = idx + 2
+            while row_idx < len(lines) and "|" in lines[row_idx] and lines[row_idx].strip():
+                row_text = lines[row_idx]
+                cells = [cell.strip() for cell in row_text.strip().strip("|").split("|")]
+                if any(_TABLE_NUMERIC_CELL_RE.match(cell) for cell in cells):
+                    numeric_rows += 1
+                if len(_PERCENT_LITERAL_RE.findall(row_text)) >= 2:
+                    multi_pct_rows += 1
+                row_idx += 1
+            table_line_range = range(idx + 1, row_idx + 1)  # 1-based inclusive
+            is_policy_table = _is_policy_definition_table(header_line)
+            if is_policy_table:
+                policy_table_lines.update(table_line_range)
+            elif numeric_rows >= 2 or multi_pct_rows >= 1:
+                snapshot_table_lines.update(table_line_range)
+                violations.append(
+                    LintViolation(
+                        guard="parametric_rule",
+                        path=rel,
+                        line=table_start,
+                        message="Pinned numeric result table snapshot detected in Guidance Card.",
+                    )
+                )
+            idx = row_idx
+            continue
+        idx += 1
+
+    # Pass 2: Scan non-table lines with policy/threshold sentence context classified FIRST.
     ranked_streak = 0
     ranked_start_line = 0
+    pct_entity_streak = 0
+    pct_entity_start_line = 0
 
-    for idx, line in enumerate(lines, start=1):
-        volatile_assertion = any(
+    for line_no, line in enumerate(lines, start=1):
+        if line_no in policy_table_lines or line_no in snapshot_table_lines:
+            if ranked_streak >= 2:
+                violations.append(
+                    LintViolation(
+                        guard="parametric_rule",
+                        path=rel,
+                        line=ranked_start_line,
+                        message="Fixed ranked Top-N entity-value list detected in Guidance Card.",
+                    )
+                )
+            ranked_streak = 0
+            if pct_entity_streak >= 2:
+                violations.append(
+                    LintViolation(
+                        guard="parametric_rule",
+                        path=rel,
+                        line=pct_entity_start_line,
+                        message=(
+                            "Pinned regional/entity percentage snapshot detected in Guidance Card."
+                        ),
+                    )
+                )
+            pct_entity_streak = 0
+            continue
+
+        has_threshold_ctx = bool(_THRESHOLD_CONTEXT_RE.search(line))
+        has_snapshot_cue = bool(_SNAPSHOT_RESULT_CUE_RE.search(line))
+        is_threshold_total_rule = bool(_THRESHOLD_QUALIFIER_BEFORE_TOTAL_RE.search(line)) and (
+            not has_snapshot_cue
+        )
+
+        volatile_assertion = (not is_threshold_total_rule) and any(
             not _is_zero_literal(match.group(1))
             for match in _VOLATILE_TOTAL_ASSERTION_RE.finditer(line)
         )
@@ -213,18 +304,20 @@ def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
                 LintViolation(
                     guard="parametric_rule",
                     path=rel,
-                    line=idx,
+                    line=line_no,
                     message="Hard-coded volatile aggregate total assertion detected.",
                 )
             )
         if _VOLATILE_CURRENCY_RE.search(line) and (
-            volatile_assertion or not _THRESHOLD_CONTEXT_RE.search(line)
+            volatile_assertion
+            or (not has_threshold_ctx)
+            or (has_snapshot_cue and not is_threshold_total_rule)
         ):
             violations.append(
                 LintViolation(
                     guard="parametric_rule",
                     path=rel,
-                    line=idx,
+                    line=line_no,
                     message="Hard-coded volatile currency total detected in Guidance Card.",
                 )
             )
@@ -233,7 +326,7 @@ def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
                 LintViolation(
                     guard="parametric_rule",
                     path=rel,
-                    line=idx,
+                    line=line_no,
                     message="Fixed ranked Top-N entity answer list detected.",
                 )
             )
@@ -242,14 +335,25 @@ def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
                 LintViolation(
                     guard="parametric_rule",
                     path=rel,
-                    line=idx,
+                    line=line_no,
                     message="Pinned result snapshot payload detected in Guidance Card.",
+                )
+            )
+
+        # Multi-percentage regional/metric snapshot on a single line (without policy context).
+        if len(_PERCENT_LITERAL_RE.findall(line)) >= 2 and not has_threshold_ctx:
+            violations.append(
+                LintViolation(
+                    guard="parametric_rule",
+                    path=rel,
+                    line=line_no,
+                    message="Pinned multi-percentage metric snapshot detected in Guidance Card.",
                 )
             )
 
         if _RANKED_LIST_LINE_RE.match(line):
             if ranked_streak == 0:
-                ranked_start_line = idx
+                ranked_start_line = line_no
             ranked_streak += 1
         else:
             if ranked_streak >= 2:
@@ -263,6 +367,24 @@ def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
                 )
             ranked_streak = 0
 
+        if _ENTITY_PCT_LINE_RE.match(line) and not has_threshold_ctx:
+            if pct_entity_streak == 0:
+                pct_entity_start_line = line_no
+            pct_entity_streak += 1
+        else:
+            if pct_entity_streak >= 2:
+                violations.append(
+                    LintViolation(
+                        guard="parametric_rule",
+                        path=rel,
+                        line=pct_entity_start_line,
+                        message=(
+                            "Pinned regional/entity percentage snapshot detected in Guidance Card."
+                        ),
+                    )
+                )
+            pct_entity_streak = 0
+
     if ranked_streak >= 2:
         violations.append(
             LintViolation(
@@ -272,33 +394,15 @@ def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
                 message="Fixed ranked Top-N entity-value list detected in Guidance Card.",
             )
         )
-
-    # Detect pinned Markdown result tables with >= 2 concrete numeric/currency data rows,
-    # while allowing legitimate policy tier / SLA / threshold definition tables.
-    idx = 0
-    while idx + 1 < len(lines):
-        if "|" in lines[idx] and _TABLE_SEP_RE.match(lines[idx + 1]):
-            header_line = lines[idx]
-            table_start = idx + 1
-            numeric_rows = 0
-            row_idx = idx + 2
-            while row_idx < len(lines) and "|" in lines[row_idx] and lines[row_idx].strip():
-                cells = [cell.strip() for cell in lines[row_idx].strip().strip("|").split("|")]
-                if any(_TABLE_NUMERIC_CELL_RE.match(cell) for cell in cells):
-                    numeric_rows += 1
-                row_idx += 1
-            if numeric_rows >= 2 and not _is_policy_definition_table(header_line):
-                violations.append(
-                    LintViolation(
-                        guard="parametric_rule",
-                        path=rel,
-                        line=table_start,
-                        message="Pinned numeric result table snapshot detected in Guidance Card.",
-                    )
-                )
-            idx = row_idx
-            continue
-        idx += 1
+    if pct_entity_streak >= 2:
+        violations.append(
+            LintViolation(
+                guard="parametric_rule",
+                path=rel,
+                line=pct_entity_start_line,
+                message="Pinned regional/entity percentage snapshot detected in Guidance Card.",
+            )
+        )
 
     return violations
 

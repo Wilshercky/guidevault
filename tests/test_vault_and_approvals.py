@@ -454,3 +454,59 @@ def test_b5_body_normalization_preserves_first_line_indentation(tmp_path: Path) 
 
     assert card_indented.spec_hash == card_indented_lf.spec_hash
     assert card_indented.spec_hash != card_unindented.spec_hash
+
+
+def test_concurrent_append_approval_missing_trailing_lf_leaves_no_blank_lines(
+    tmp_path: Path,
+) -> None:
+    import threading
+
+    vault = init_vault(tmp_path / "vault_concurrent")
+    _write_card(vault, "rule.md", card_id="card_conc", status="active")
+    card = load_guidance_cards(vault)[0]
+
+    # Seed valid initial record WITHOUT trailing LF.
+    initial = ApprovalRecord(
+        card_id=card.id,
+        spec_hash=card.spec_hash,
+        approved_by="seed_reviewer",
+        approved_at_utc="2026-12-27T12:00:00Z",
+        action=ApprovalAction.APPROVE,
+        note="seed without trailing lf",
+    )
+    ledger_path = vault / APPROVALS_REL_PATH
+    ledger_path.write_bytes(initial.model_dump_json().encode("utf-8"))
+
+    num_writers = 4
+    barrier = threading.Barrier(num_writers)
+    errors: list[BaseException] = []
+
+    def _worker(worker_idx: int) -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            append_approval(
+                vault,
+                card_id=card.id,
+                spec_hash=card.spec_hash,
+                approved_by=f"reviewer_{worker_idx}",
+                action=ApprovalAction.APPROVE,
+                note=f"concurrent write {worker_idx}",
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(num_writers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+
+    assert errors == []
+    raw = ledger_path.read_bytes().decode("utf-8")
+    assert "\n\n" not in raw
+    assert raw.endswith("\n")
+
+    records = load_approvals(vault)
+    assert len(records) == 1 + num_writers
+    assert records[0] == initial
+    assert {r.approved_by for r in records[1:]} == {f"reviewer_{i}" for i in range(num_writers)}
