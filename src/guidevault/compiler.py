@@ -346,10 +346,16 @@ def load_archived_inline_sweep_profiles(
     source_review_notes: Sequence[str],
     *,
     domain: str,
+    target_profile_name: str | None = None,
 ) -> tuple[SweepProfile, ...]:
-    """Load verified inline Sweep Profiles from same-domain archived Review Notes (newest-first)."""
+    """Return the active selected inline Sweep Profile from archived same-domain notes.
+
+    Walks ``source_review_notes`` newest-first and fails closed: only returns an inline
+    Sweep Profile when the newest archived Review Note that bound a Sweep Profile actually
+    selected that inline definition in ``domain``. Never resurrects unselected or superseded
+    historical inline blocks across profile switches, domain changes, or external bindings.
+    """
     root_resolved = Path(vault_root).resolve()
-    by_name: dict[str, SweepProfile] = {}
 
     for rel_note in reversed(source_review_notes):
         try:
@@ -360,23 +366,47 @@ def load_archived_inline_sweep_profiles(
                 require_traces_html=False,
             )
         except PathFenceViolationError:
-            continue
+            break
         if not target.is_file() or target.is_symlink():
-            continue
+            break
         try:
             archived_note = load_review_note_file(root_resolved, target)
         except GuidevaultError:
-            continue
+            break
         if archived_note.frontmatter.domain != domain:
-            continue
+            break
         try:
             profiles = _extract_inline_sweep_profiles(archived_note)
         except CompileError:
-            continue
-        for prof in profiles:
-            by_name.setdefault(prof.name, prof)
+            break
 
-    return tuple(by_name.values())
+        inline_by_name: dict[str, SweepProfile] = {}
+        duplicate_name = False
+        for prof in profiles:
+            if prof.name in inline_by_name:
+                duplicate_name = True
+                break
+            inline_by_name[prof.name] = prof
+        if duplicate_name:
+            break
+
+        selected = archived_note.frontmatter.sweep_profile
+        if selected is not None:
+            if selected in inline_by_name and (
+                target_profile_name is None or selected == target_profile_name
+            ):
+                return (inline_by_name[selected],)
+            break
+
+        if len(inline_by_name) == 1:
+            sole = next(iter(inline_by_name.values()))
+            if target_profile_name is None or sole.name == target_profile_name:
+                return (sole,)
+            break
+        if len(inline_by_name) > 1:
+            break
+
+    return ()
 
 
 def resolve_sweep_profile(
@@ -1057,6 +1087,7 @@ def compile_card_evalset(
             root_resolved,
             existing.source_review_notes,
             domain=card.domain,
+            target_profile_name=existing.sweep_profile,
         )
         if existing.sweep_profile is not None
         else ()

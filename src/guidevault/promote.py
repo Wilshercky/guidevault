@@ -484,18 +484,20 @@ def promote_review_note(
         and existing_checks.sweep_profile is None
     )
     archived_inline_sweeps: tuple[SweepProfile, ...] = ()
-    if same_domain and existing_checks is not None and effective_sweep_name is not None:
+    if (
+        same_domain
+        and existing_checks is not None
+        and fm.sweep_profile is None
+        and not inline_sweeps
+        and effective_sweep_name is not None
+    ):
         archived_inline_sweeps = load_archived_inline_sweep_profiles(
             root_resolved,
             existing_checks.source_review_notes,
             domain=fm.domain,
+            target_profile_name=effective_sweep_name,
         )
-    merged_inline_by_name: dict[str, SweepProfile] = {}
-    for prof in (*inline_sweeps, *archived_inline_sweeps):
-        merged_inline_by_name.setdefault(prof.name, prof)
-    effective_inline_profiles = (
-        tuple(merged_inline_by_name.values()) if effective_sweep_name is not None else inline_sweeps
-    )
+    effective_inline_profiles = archived_inline_sweeps if archived_inline_sweeps else inline_sweeps
     profile = resolve_sweep_profile(
         root_resolved,
         profile_name=effective_sweep_name,

@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
 from guidevault.cli import main as cli_main
-from guidevault.compiler import compile_all_evalsets, compile_card_evalset, compile_review_note
+from guidevault.compiler import (
+    compile_all_evalsets,
+    compile_card_evalset,
+    compile_review_note,
+    load_checks_spec,
+)
 from guidevault.errors import CompileError
 from guidevault.lint import lint_vault
 from guidevault.models import EvalExitCode, SweepProfile, SweepSlice
@@ -107,6 +113,25 @@ _TWO_INLINE_SWEEPS = (
     + "```\n"
 )
 
+_TWO_INLINE_SWEEPS_OTHER_FIRST = (
+    _BASE_INVARIANT
+    + "\n"
+    + "```yaml sweep\n"
+    + "name: other\n"
+    + "slices:\n"
+    + "  - slice_id: blue\n"
+    + "    params:\n"
+    + "      shade: blue\n"
+    + "```\n\n"
+    + "```yaml sweep\n"
+    + "name: local\n"
+    + "slices:\n"
+    + "  - slice_id: red\n"
+    + "    params:\n"
+    + "      shade: red\n"
+    + "```\n"
+)
+
 
 # --- B3: Unchecked box inside Markdown emphasis ---
 
@@ -166,6 +191,7 @@ def test_r3_b3_genuine_emphasized_and_checked_approvals_still_pass(
     [
         ("single_inline", _SINGLE_INLINE_SWEEP),
         ("two_inline_disambiguated", _TWO_INLINE_SWEEPS),
+        ("two_inline_other_first", _TWO_INLINE_SWEEPS_OTHER_FIRST),
     ],
 )
 def test_r3_b8_named_inline_sweep_full_compile_promote_and_sync_hash_lifecycle(
@@ -290,3 +316,392 @@ def test_r3_b8_deleted_vault_sweep_and_cross_domain_inline_still_fail_closed(
         compile_review_note(vault_dom, n_thicket, registry=reg, dry_run=True)
     with pytest.raises(CompileError):
         promote_review_note(vault_dom, n_thicket, approved_by="alice", registry=reg)
+
+
+# --- Round-4 B8: Unselected / superseded archived inline Sweep Profile isolation ---
+
+
+def _inline_sweep_block(name: str, slice_id: str, shade: str) -> str:
+    return (
+        "```yaml sweep\n"
+        f"name: {name}\n"
+        "slices:\n"
+        f"  - slice_id: {slice_id}\n"
+        "    params:\n"
+        f"      shade: {shade}\n"
+        "```\n"
+    )
+
+
+def test_r4_b8_deleted_external_sweep_does_not_resurrect_unselected_archived_inline(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault = init_vault(tmp_path / "vault_r4_collision")
+
+    # Step 1: Promote Note 1 with two inline profiles (local + unselected colors=gold),
+    # explicitly selecting local.
+    sec3_note1 = (
+        _BASE_INVARIANT
+        + "\n"
+        + _inline_sweep_block("local", "local_spring", "coral")
+        + "\n"
+        + _inline_sweep_block("colors", "colors_spring", "gold")
+    )
+    _write_note(
+        vault,
+        "n1_local",
+        trace_id="inv_r4_1",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="local",
+        sec3=sec3_note1,
+    )
+    assert cli_main(["promote", "inbox/n1_local.md", "--vault", str(vault), "--by", "alice"]) == (
+        int(EvalExitCode.PASS)
+    )
+    capsys.readouterr()
+
+    # Step 2: Create world/sweeps/colors.yaml (violet) and promote Note 2 selecting colors
+    # without inline blocks.
+    sweeps_dir = vault / "world" / "sweeps"
+    sweeps_dir.mkdir(parents=True, exist_ok=True)
+    colors_yaml = sweeps_dir / "colors.yaml"
+    colors_yaml.write_text(
+        "name: colors\nslices:\n  - slice_id: colors_spring\n    params:\n      shade: violet\n",
+        encoding="utf-8",
+    )
+    _write_note(
+        vault,
+        "n2_colors",
+        trace_id="inv_r4_2",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="colors",
+        sec3=_BASE_INVARIANT,
+    )
+    assert cli_main(["promote", "inbox/n2_colors.md", "--vault", str(vault), "--by", "alice"]) == (
+        int(EvalExitCode.PASS)
+    )
+    capsys.readouterr()
+    assert cli_main(["lint", str(vault)]) == int(EvalExitCode.PASS)
+    capsys.readouterr()
+
+    checks_after_n2 = load_checks_spec(vault, "ivy")
+    assert [c.user_prompt for c in checks_after_n2.cases] == ["Show ivy shade violet."]
+
+    # Step 3: Delete world/sweeps/colors.yaml; all 4 operations must fail closed with exit 2
+    colors_yaml.unlink()
+    _write_note(
+        vault,
+        "n3_colors",
+        trace_id="inv_r4_3",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="colors",
+        sec3=_BASE_INVARIANT,
+    )
+    before = _snapshot_tree(vault)
+
+    rc_dry = cli_main(["compile", "inbox/n3_colors.md", "--dry-run", "--vault", str(vault)])
+    err_dry = capsys.readouterr().err
+    assert rc_dry == int(EvalExitCode.ERROR)
+    assert "COMPILE_ERROR" in err_dry
+    assert _snapshot_tree(vault) == before
+
+    rc_promote = cli_main(["promote", "inbox/n3_colors.md", "--vault", str(vault), "--by", "alice"])
+    err_promote = capsys.readouterr().err
+    assert rc_promote == int(EvalExitCode.ERROR)
+    assert "COMPILE_ERROR" in err_promote
+    assert _snapshot_tree(vault) == before
+
+    rc_card = cli_main(["compile", "--card", "ivy", "--vault", str(vault)])
+    err_card = capsys.readouterr().err
+    assert rc_card == int(EvalExitCode.ERROR)
+    assert "COMPILE_ERROR" in err_card
+    assert _snapshot_tree(vault) == before
+
+    rc_all = cli_main(["compile", "--all", "--vault", str(vault)])
+    err_all = capsys.readouterr().err
+    assert rc_all == int(EvalExitCode.ERROR)
+    assert "COMPILE_ERROR" in err_all
+    assert _snapshot_tree(vault) == before
+
+    checks_final = json.loads((vault / "evalsets" / "ivy.checks.json").read_text(encoding="utf-8"))
+    assert checks_final["cases"][0]["user_prompt"] == "Show ivy shade violet."
+
+
+def test_r4_b8_same_domain_omitted_selector_inherits_selected_inline_profile(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault = init_vault(tmp_path / "vault_r4_inherit")
+
+    # Note 1 defines and selects inline local (coral)
+    _write_note(
+        vault,
+        "n1_local",
+        trace_id="inv_r4_inh1",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="local",
+        sec3=_BASE_INVARIANT + "\n" + _inline_sweep_block("local", "local_spring", "coral"),
+    )
+    assert cli_main(["promote", "inbox/n1_local.md", "--vault", str(vault), "--by", "alice"]) == (
+        int(EvalExitCode.PASS)
+    )
+    capsys.readouterr()
+
+    # Note 2 omits sweep_profile and defines no inline blocks (amending rule text only)
+    _write_note(
+        vault,
+        "n2_rule_only",
+        trace_id="inv_r4_inh2",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile=None,
+        sec3=_BASE_INVARIANT,
+    )
+
+    # Dry-run keeps its note-only contract (cannot see archived inline profiles)
+    rc_dry = cli_main(["compile", "inbox/n2_rule_only.md", "--dry-run", "--vault", str(vault)])
+    err_dry = capsys.readouterr().err
+    assert rc_dry == int(EvalExitCode.ERROR)
+    assert "MISSING_SWEEP_PARAM" in err_dry
+
+    # Promote inherits local (coral) cleanly, and compile --card / --all continue to resolve it
+    assert cli_main(
+        ["promote", "inbox/n2_rule_only.md", "--vault", str(vault), "--by", "alice"]
+    ) == int(EvalExitCode.PASS)
+    capsys.readouterr()
+
+    assert cli_main(["compile", "--card", "ivy", "--vault", str(vault)]) == int(EvalExitCode.PASS)
+    capsys.readouterr()
+    assert cli_main(["compile", "--all", "--vault", str(vault)]) == int(EvalExitCode.PASS)
+    capsys.readouterr()
+    assert cli_main(["lint", str(vault)]) == int(EvalExitCode.PASS)
+    capsys.readouterr()
+
+    checks = load_checks_spec(vault, "ivy")
+    assert checks.sweep_profile == "local"
+    assert [c.user_prompt for c in checks.cases] == ["Show ivy shade coral."]
+
+
+def test_r4_b8_zombie_switch_back_after_external_sweep_deleted_fails_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault = init_vault(tmp_path / "vault_r4_zombie")
+
+    # Note 1 defines and selects inline local (coral)
+    _write_note(
+        vault,
+        "n1_local",
+        trace_id="inv_r4_z1",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="local",
+        sec3=_BASE_INVARIANT + "\n" + _inline_sweep_block("local", "local_spring", "coral"),
+    )
+    assert cli_main(["promote", "inbox/n1_local.md", "--vault", str(vault), "--by", "alice"]) == (
+        int(EvalExitCode.PASS)
+    )
+    capsys.readouterr()
+
+    # Note 2 binds external world/sweeps/other.yaml (teal) with no inline blocks
+    sweeps_dir = vault / "world" / "sweeps"
+    sweeps_dir.mkdir(parents=True, exist_ok=True)
+    other_yaml = sweeps_dir / "other.yaml"
+    other_yaml.write_text(
+        "name: other\nslices:\n  - slice_id: other_spring\n    params:\n      shade: teal\n",
+        encoding="utf-8",
+    )
+    _write_note(
+        vault,
+        "n2_other",
+        trace_id="inv_r4_z2",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="other",
+        sec3=_BASE_INVARIANT,
+    )
+    assert cli_main(["promote", "inbox/n2_other.md", "--vault", str(vault), "--by", "alice"]) == (
+        int(EvalExitCode.PASS)
+    )
+    capsys.readouterr()
+    assert [c.user_prompt for c in load_checks_spec(vault, "ivy").cases] == ["Show ivy shade teal."]
+
+    # Delete world/sweeps/other.yaml
+    other_yaml.unlink()
+    before_compile = _snapshot_tree(vault)
+
+    rc_card = cli_main(["compile", "--card", "ivy", "--vault", str(vault)])
+    err_card = capsys.readouterr().err
+    assert rc_card == int(EvalExitCode.ERROR)
+    assert "COMPILE_ERROR" in err_card
+    assert _snapshot_tree(vault) == before_compile
+
+    rc_all = cli_main(["compile", "--all", "--vault", str(vault)])
+    err_all = capsys.readouterr().err
+    assert rc_all == int(EvalExitCode.ERROR)
+    assert "COMPILE_ERROR" in err_all
+    assert _snapshot_tree(vault) == before_compile
+
+    # Note 3a omitting sweep_profile cannot resurrect Note 1's local when Note 2's other is missing
+    note_omit = _write_note(
+        vault,
+        "n3_omit",
+        trace_id="inv_r4_z3a",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile=None,
+        sec3=_BASE_INVARIANT,
+    )
+    before_omit = _snapshot_tree(vault)
+    rc_omit = cli_main(["promote", "inbox/n3_omit.md", "--vault", str(vault), "--by", "alice"])
+    err_omit = capsys.readouterr().err
+    assert rc_omit == int(EvalExitCode.ERROR)
+    assert "COMPILE_ERROR" in err_omit
+    assert _snapshot_tree(vault) == before_omit
+    note_omit.unlink()
+
+    # Note 3b explicitly selecting local without inline blocks or vault file must also fail closed
+    _write_note(
+        vault,
+        "n3_local_ref",
+        trace_id="inv_r4_z3b",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="local",
+        sec3=_BASE_INVARIANT,
+    )
+    before_ref = _snapshot_tree(vault)
+    rc_ref_dry = cli_main(["compile", "inbox/n3_local_ref.md", "--dry-run", "--vault", str(vault)])
+    err_ref_dry = capsys.readouterr().err
+    assert rc_ref_dry == int(EvalExitCode.ERROR)
+    assert "COMPILE_ERROR" in err_ref_dry
+    assert _snapshot_tree(vault) == before_ref
+
+    rc_ref_prom = cli_main(
+        ["promote", "inbox/n3_local_ref.md", "--vault", str(vault), "--by", "alice"]
+    )
+    err_ref_prom = capsys.readouterr().err
+    assert rc_ref_prom == int(EvalExitCode.ERROR)
+    assert "COMPILE_ERROR" in err_ref_prom
+    assert _snapshot_tree(vault) == before_ref
+
+
+def test_r4_b8_same_domain_inline_update_picks_newest_selected_definition(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault = init_vault(tmp_path / "vault_r4_update")
+
+    _write_note(
+        vault,
+        "n1_coral",
+        trace_id="inv_r4_u1",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="local",
+        sec3=_BASE_INVARIANT + "\n" + _inline_sweep_block("local", "local_spring", "coral"),
+    )
+    assert cli_main(["promote", "inbox/n1_coral.md", "--vault", str(vault), "--by", "alice"]) == (
+        int(EvalExitCode.PASS)
+    )
+    capsys.readouterr()
+
+    _write_note(
+        vault,
+        "n2_pink",
+        trace_id="inv_r4_u2",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="local",
+        sec3=_BASE_INVARIANT + "\n" + _inline_sweep_block("local", "local_spring", "pink"),
+    )
+    assert cli_main(["promote", "inbox/n2_pink.md", "--vault", str(vault), "--by", "alice"]) == (
+        int(EvalExitCode.PASS)
+    )
+    capsys.readouterr()
+
+    assert cli_main(["compile", "--all", "--vault", str(vault)]) == int(EvalExitCode.PASS)
+    capsys.readouterr()
+    assert cli_main(["lint", str(vault)]) == int(EvalExitCode.PASS)
+    capsys.readouterr()
+
+    checks = load_checks_spec(vault, "ivy")
+    assert [c.user_prompt for c in checks.cases] == ["Show ivy shade pink."]
+
+
+def test_r4_b8_same_name_external_replacement_does_not_fall_back_to_prior_inline(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault = init_vault(tmp_path / "vault_r4_same_name")
+
+    # Note 1 defines and selects inline colors (gold)
+    _write_note(
+        vault,
+        "n1_colors_inline",
+        trace_id="inv_r4_sn1",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="colors",
+        sec3=_BASE_INVARIANT + "\n" + _inline_sweep_block("colors", "colors_spring", "gold"),
+    )
+    assert cli_main(
+        ["promote", "inbox/n1_colors_inline.md", "--vault", str(vault), "--by", "alice"]
+    ) == int(EvalExitCode.PASS)
+    capsys.readouterr()
+
+    # Note 2 selects external world/sweeps/colors.yaml (violet) with no inline blocks
+    sweeps_dir = vault / "world" / "sweeps"
+    sweeps_dir.mkdir(parents=True, exist_ok=True)
+    colors_yaml = sweeps_dir / "colors.yaml"
+    colors_yaml.write_text(
+        "name: colors\nslices:\n  - slice_id: colors_spring\n    params:\n      shade: violet\n",
+        encoding="utf-8",
+    )
+    _write_note(
+        vault,
+        "n2_colors_ext",
+        trace_id="inv_r4_sn2",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="colors",
+        sec3=_BASE_INVARIANT,
+    )
+    assert cli_main(
+        ["promote", "inbox/n2_colors_ext.md", "--vault", str(vault), "--by", "alice"]
+    ) == int(EvalExitCode.PASS)
+    capsys.readouterr()
+    assert [c.user_prompt for c in load_checks_spec(vault, "ivy").cases] == [
+        "Show ivy shade violet."
+    ]
+
+    # Deleting world/sweeps/colors.yaml must NOT silently revert to Note 1's inline gold
+    colors_yaml.unlink()
+    before = _snapshot_tree(vault)
+    for argv in (
+        ["compile", "--card", "ivy", "--vault", str(vault)],
+        ["compile", "--all", "--vault", str(vault)],
+    ):
+        rc = cli_main(argv)
+        err = capsys.readouterr().err
+        assert rc == int(EvalExitCode.ERROR)
+        assert "COMPILE_ERROR" in err
+        assert _snapshot_tree(vault) == before
