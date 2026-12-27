@@ -29,6 +29,7 @@ from guidevault.review_note import (
     load_review_notes,
     parse_review_note,
     seed_review_note_markdown,
+    validate_minimum_checks,
     validate_promotion_readiness,
 )
 from guidevault.trace import (
@@ -229,6 +230,9 @@ _SWEEP_WRAPPED = (
         ("checked-tbd", "- [x] TBD\n"),
         ("ordered-todo", "1. TODO: add check later\n"),
         ("star-placeholder", "* placeholder\n"),
+        ("dash-placeholder-for-future-check", "- placeholder for a future check\n"),
+        ("dash-placeholder-hyphen", "- placeholder - fill in later\n"),
+        ("dash-placeholder-check", "- placeholder check\n"),
         ("star-pending", "* pending\n"),
         ("dash-pending-colon", "- pending: add invariant later\n"),
         ("dash-pending-review", "- pending review\n"),
@@ -252,6 +256,9 @@ def test_b3_placeholder_or_sweep_only_fails_minimum_checks_and_active_lint(
 
     note = parse_review_note(note_path.read_text(encoding="utf-8"), source_label="inbox/bad.md")
     assert note.has_minimum_checks is False
+    with pytest.raises(ReviewNoteValidationError) as min_exc:
+        validate_minimum_checks(note)
+    assert min_exc.value.code == "REVIEW_NOTE_VALIDATION"
     with pytest.raises(ReviewNoteValidationError) as exc_info:
         validate_promotion_readiness(note)
     assert exc_info.value.code == "REVIEW_NOTE_VALIDATION"
@@ -259,34 +266,53 @@ def test_b3_placeholder_or_sweep_only_fails_minimum_checks_and_active_lint(
     report = lint_vault(vault)
     assert report.ok is False, f"Expected active lint fail for {section_slot}/{label}"
     assert any(v.guard == "schema_and_ids" for v in report.violations)
+    assert cli_main(["lint", str(vault)]) == int(EvalExitCode.FAIL)
 
 
 @pytest.mark.parametrize(
-    ("label", "prose_body"),
+    ("section_slot", "label", "prose_body"),
     [
-        ("plain", "Pending orders must be excluded from the count.\n"),
-        ("bulleted", "- Pending orders must be excluded from the count.\n"),
+        ("sec2", "pending-plain", "Pending orders must be excluded from the count.\n"),
+        ("sec2", "pending-bulleted", "- Pending orders must be excluded from the count.\n"),
+        ("sec2", "placeholder-values-plain", "Placeholder values must be rejected.\n"),
+        ("sec2", "placeholder-values-bulleted", "- Placeholder values must be rejected.\n"),
+        ("sec3", "pending-plain", "Pending orders must be excluded from the count.\n"),
+        ("sec3", "pending-bulleted", "- Pending orders must be excluded from the count.\n"),
         (
-            "with-top-level-sweep",
+            "sec3",
+            "pending-with-top-level-sweep",
             _SWEEP_ONLY + "\nPending orders must be excluded from the count.\n",
         ),
         (
-            "with-wrapped-sweep",
+            "sec3",
+            "pending-with-wrapped-sweep",
             _SWEEP_WRAPPED + "\n- Pending orders must be excluded from the count.\n",
         ),
+        ("sec3", "placeholder-values-plain", "Placeholder values must be rejected.\n"),
+        ("sec3", "placeholder-values-bulleted", "- Placeholder values must be rejected.\n"),
+        ("sec4", "pending-plain", "Pending orders must be excluded from the count.\n"),
+        ("sec4", "pending-bulleted", "- Pending orders must be excluded from the count.\n"),
+        (
+            "sec4",
+            "pending-with-top-level-sweep",
+            _SWEEP_ONLY + "\nPending orders must be excluded from the count.\n",
+        ),
+        (
+            "sec4",
+            "pending-with-wrapped-sweep",
+            _SWEEP_WRAPPED + "\n- Pending orders must be excluded from the count.\n",
+        ),
+        ("sec4", "placeholder-values-plain", "Placeholder values must be rejected.\n"),
+        ("sec4", "placeholder-values-bulleted", "- Placeholder values must be rejected.\n"),
     ],
 )
-@pytest.mark.parametrize("section_slot", ["sec2", "sec3", "sec4"])
-def test_b3_genuine_pending_domain_prose_accepted_across_sections_2_to_4(
+def test_b3_genuine_pending_and_placeholder_value_prose_accepted_across_sections_2_to_4(
     tmp_path: Path,
+    section_slot: str,
     label: str,
     prose_body: str,
-    section_slot: str,
 ) -> None:
-    if section_slot == "sec2" and "sweep" in label:
-        # Section 2 (General rule) forbids Sweep Profiles by Guard #4; test plain/bulleted in Sec 2.
-        return
-    vault = init_vault(tmp_path / f"vault_b3_pending_{section_slot}_{label}")
+    vault = init_vault(tmp_path / f"vault_b3_prose_{section_slot}_{label}")
     sec2 = prose_body if section_slot == "sec2" else "Count only eligible items.\n"
     sec3 = (
         prose_body
@@ -296,7 +322,7 @@ def test_b3_genuine_pending_domain_prose_accepted_across_sections_2_to_4(
     sec4 = prose_body if section_slot == "sec4" else "<!-- optional -->\n"
     note_path = _write_note(
         vault,
-        "pending_ok.md",
+        "prose_ok.md",
         status="active",
         sec2=sec2,
         sec3=sec3,
@@ -306,6 +332,7 @@ def test_b3_genuine_pending_domain_prose_accepted_across_sections_2_to_4(
     note = load_review_note_file(vault, note_path)
     assert note.has_general_rule is True
     assert note.has_minimum_checks is True
+    validate_minimum_checks(note)
     validate_promotion_readiness(note)
     report = lint_vault(vault)
     assert report.ok is True, f"Unexpected violations for {section_slot}/{label}: {report}"
