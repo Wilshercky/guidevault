@@ -5,7 +5,9 @@ from __future__ import annotations
 import sqlite3
 import time
 from collections.abc import Mapping
+from contextlib import suppress
 from pathlib import Path
+from types import TracebackType
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -299,9 +301,182 @@ def describe_acme_schema(db_path: Path | str) -> dict[str, Any]:
         conn.close()
 
 
+class ReadOnlySnapshotSession:
+    """Single pinned read-only SQLite snapshot for executing multiple sandboxed queries.
+
+    Opens one `mode=ro` connection with `PRAGMA query_only = ON`, pins a read transaction
+    before locking down `set_authorizer` to `{SQLITE_SELECT, SQLITE_READ, SQLITE_FUNCTION}`,
+    and resets the per-statement `set_progress_handler` deadline on every `execute()` call.
+    """
+
+    def __init__(
+        self,
+        db_path: Path | str,
+        *,
+        timeout_ms: int = DEFAULT_TIMEOUT_MS,
+        max_rows: int = DEFAULT_MAX_ROWS,
+    ) -> None:
+        self._db_path = Path(db_path).resolve()
+        self._timeout_ms = timeout_ms
+        self._max_rows = max_rows
+        self._conn: sqlite3.Connection | None = None
+
+    def __enter__(self) -> ReadOnlySnapshotSession:
+        if not self._db_path.is_file():
+            raise FileNotFoundError(f"SQLite database file does not exist: {self._db_path}")
+
+        uri = f"file:{quote(str(self._db_path))}?mode=ro"
+        conn = sqlite3.connect(
+            uri,
+            uri=True,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            # Begin and pin read snapshot before installing strict 3-action authorizer.
+            conn.execute("BEGIN")
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+
+            def _authorizer(
+                action: int,
+                arg1: str | None,
+                arg2: str | None,
+                dbname: str | None,
+                source: str | None,
+            ) -> int:
+                del arg1, dbname, source
+                if action not in _ALLOWED_AUTHORIZER_ACTIONS:
+                    return sqlite3.SQLITE_DENY
+                if action == sqlite3.SQLITE_FUNCTION and (arg2 or "").lower() == "load_extension":
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            conn.set_authorizer(_authorizer)
+        except BaseException:
+            conn.close()
+            raise
+
+        self._conn = conn
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
+        del exc_type, exc_val, exc_tb
+        conn = self._conn
+        self._conn = None
+        if conn is not None:
+            try:
+                conn.set_progress_handler(None, 0)
+                conn.set_authorizer(None)
+                if conn.in_transaction:
+                    with suppress(sqlite3.Error):
+                        conn.execute("ROLLBACK")
+            finally:
+                conn.close()
+
+    def execute(
+        self,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        timeout_ms: int | None = None,
+        max_rows: int | None = None,
+    ) -> dict[str, Any]:
+        """Execute one Layer-1-gated read-only SELECT inside the pinned snapshot."""
+        if self._conn is None:
+            raise RuntimeError("ReadOnlySnapshotSession is not open.")
+
+        eff_timeout = self._timeout_ms if timeout_ms is None else timeout_ms
+        eff_max_rows = self._max_rows if max_rows is None else max_rows
+
+        try:
+            validate_readonly_select_sql(sql)
+        except SqlReadOnlyViolationError as exc:
+            return SqlExecutionEnvelope(
+                status="denied",
+                columns=(),
+                rows=(),
+                row_count=0,
+                truncated=False,
+                error=str(exc),
+            ).to_tool_dict()
+
+        if eff_max_rows < 1:
+            return SqlExecutionEnvelope(
+                status="error",
+                columns=(),
+                rows=(),
+                row_count=0,
+                truncated=False,
+                error="max_rows must be >= 1.",
+            ).to_tool_dict()
+
+        if eff_timeout > 0:
+            deadline = time.monotonic() + (eff_timeout / 1000.0)
+
+            def _progress() -> int:
+                return 1 if time.monotonic() >= deadline else 0
+
+            self._conn.set_progress_handler(_progress, _PROGRESS_STEP_OPS)
+        else:
+            self._conn.set_progress_handler(None, 0)
+
+        try:
+            cursor = (
+                self._conn.execute(sql, dict(params))
+                if params is not None
+                else self._conn.execute(sql)
+            )
+            columns = tuple(str(col[0]) for col in (cursor.description or ()))
+            fetched = cursor.fetchmany(eff_max_rows + 1)
+            truncated = len(fetched) > eff_max_rows
+            rows = tuple(tuple(row) for row in fetched[:eff_max_rows])
+            return SqlExecutionEnvelope(
+                status="ok",
+                columns=columns,
+                rows=rows,
+                row_count=len(rows),
+                truncated=truncated,
+                error=None,
+            ).to_tool_dict()
+        except sqlite3.OperationalError as exc:
+            msg = str(exc)
+            lowered = msg.lower()
+            if "interrupted" in lowered:
+                return SqlExecutionEnvelope(
+                    status="error",
+                    error=f"SQL query exceeded timeout_ms={eff_timeout}ms: {msg}",
+                ).to_tool_dict()
+            if "not authorized" in lowered or "readonly" in lowered:
+                return SqlExecutionEnvelope(
+                    status="denied",
+                    error=f"SQLite read-only sandbox denied operation: {msg}",
+                ).to_tool_dict()
+            return SqlExecutionEnvelope(
+                status="error",
+                error=f"SQLite execution error: {msg}",
+            ).to_tool_dict()
+        except sqlite3.DatabaseError as exc:
+            msg = str(exc)
+            status: Literal["denied", "error"] = (
+                "denied"
+                if "not authorized" in msg.lower() or "readonly" in msg.lower()
+                else "error"
+            )
+            return SqlExecutionEnvelope(status=status, error=msg).to_tool_dict()
+        finally:
+            self._conn.set_progress_handler(None, 0)
+
+
 __all__ = [
     "DEFAULT_MAX_ROWS",
     "DEFAULT_TIMEOUT_MS",
+    "ReadOnlySnapshotSession",
     "SqlExecutionEnvelope",
     "SqlReadOnlyViolationError",
     "describe_acme_schema",

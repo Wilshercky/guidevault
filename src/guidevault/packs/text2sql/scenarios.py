@@ -162,7 +162,9 @@ When ranking top customers by net revenue for a requested region and reporting w
   kind: sql.has_order_and_limit
   params:
     min_order_keys: 2
+    primary_order_direction: desc
     require_tie_breaker_column: customer_id
+    tie_breaker_direction: asc
 - id: inv_row_count_cap
   label: Result row count bounded by top_n
   kind: sql.result_row_count
@@ -635,17 +637,19 @@ def seed_acme_vault(
     approved_by: str = "sme_reviewer",
 ) -> Path:
     """Create a clean-room Acme Commerce Guidance Vault with World Facts and 4 seed scenarios."""
-    vault = init_vault(vault_root)
+    resolved_root = Path(vault_root).resolve()
+    vault = init_vault(resolved_root).resolve()
     (vault / "world" / "acme-schema.md").write_text(ACME_SCHEMA_WORLD_FACT, encoding="utf-8")
     (vault / "world" / "acme-metrics.md").write_text(ACME_METRICS_WORLD_FACT, encoding="utf-8")
 
     for slug, note_text in SEED_SCENARIO_NOTES.items():
-        note_path = vault / "inbox" / f"{slug}.md"
+        rel_note = f"inbox/{slug}.md"
+        note_path = vault / rel_note
         note_path.write_text(note_text, encoding="utf-8")
         if promote_all:
             promote_review_note(
                 vault,
-                note_path,
+                rel_note,
                 approved_by=approved_by,
                 note=f"Seed M4 scenario {slug}",
             )

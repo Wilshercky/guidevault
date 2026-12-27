@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from typing import Any, Literal, cast
 
 import sqlglot
@@ -20,6 +22,21 @@ from guidevault.packs.text2sql.sandbox import (
 
 _STRICT_CONFIG = ConfigDict(frozen=True, extra="forbid")
 _SCALAR = str | int | float | bool
+_VALID_NAMED_PARAM_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_POSITIVE_INT_LITERAL_RE = re.compile(r"^\d+$")
+
+
+def _reject_bool_numeric(value: Any, field_name: str) -> Any:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be numeric, not bool.")
+    return value
+
+
+def _validate_finite_non_negative_float(value: Any, field_name: str) -> Any:
+    _reject_bool_numeric(value, field_name)
+    if isinstance(value, (int, float)) and (not math.isfinite(float(value)) or float(value) < 0.0):
+        raise ValueError(f"{field_name} must be a finite float >= 0.0.")
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,14 +50,53 @@ class ExtractedSqlCall:
 
 
 def _is_valid_ok_envelope(body: Any) -> bool:
+    """Strictly validate canonical run_sql status='ok' envelope structure."""
     if not isinstance(body, Mapping):
         return False
     typed = cast(Mapping[Any, Any], body)
-    return (
-        typed.get("status") == "ok"
-        and isinstance(typed.get("columns"), list)
-        and isinstance(typed.get("rows"), list)
-    )
+    if typed.get("status") != "ok":
+        return False
+
+    columns = typed.get("columns")
+    if not isinstance(columns, list):
+        return False
+    col_list = cast(list[Any], columns)
+    if not all(isinstance(col, str) for col in col_list):
+        return False
+
+    rows = typed.get("rows")
+    if not isinstance(rows, list):
+        return False
+    row_list = cast(list[Any], rows)
+    expected_width = len(col_list)
+    for row in row_list:
+        if not isinstance(row, list):
+            return False
+        if len(cast(list[Any], row)) != expected_width:
+            return False
+
+    row_count = typed.get("row_count")
+    if not isinstance(row_count, int) or isinstance(row_count, bool):
+        return False
+    if row_count != len(row_list):
+        return False
+
+    truncated = typed.get("truncated")
+    if not isinstance(truncated, bool):
+        return False
+
+    return "error" in typed and typed.get("error") is None
+
+
+def _extract_explicit_call_id(entry: Mapping[str, Any]) -> str | None:
+    raw = entry.get("id")
+    if raw is None:
+        raw = entry.get("call_id")
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped:
+            return stripped
+    return None
 
 
 def extract_sql_calls(
@@ -48,7 +104,12 @@ def extract_sql_calls(
     *,
     tool_name: str = "run_sql",
 ) -> tuple[ExtractedSqlCall, ...]:
-    """Extract all SQL tool calls paired with their corresponding response envelopes."""
+    """Extract all SQL tool calls paired with their corresponding response envelopes.
+
+    When explicit non-empty call/response IDs are present, pairing is strictly by equal ID
+    (never falling back to positional pairing across mismatched IDs). Unlabeled calls pair
+    positionally strictly with unlabeled responses.
+    """
     matching_calls: list[dict[str, Any]] = [
         call for call in record.tool_calls if str(call.get("name", "")) == tool_name
     ]
@@ -57,12 +118,20 @@ def extract_sql_calls(
     ]
 
     resp_by_id: dict[str, dict[str, Any]] = {}
+    duplicate_resp_ids: set[str] = set()
+    unlabeled_responses: list[dict[str, Any]] = []
     for resp in matching_responses:
-        call_id = resp.get("id") or resp.get("call_id")
-        if isinstance(call_id, str) and call_id:
-            resp_by_id[call_id] = resp
+        resp_id = _extract_explicit_call_id(resp)
+        if resp_id is not None:
+            if resp_id in resp_by_id:
+                duplicate_resp_ids.add(resp_id)
+            else:
+                resp_by_id[resp_id] = resp
+        else:
+            unlabeled_responses.append(resp)
 
     extracted: list[ExtractedSqlCall] = []
+    unlabeled_idx = 0
     for idx, call in enumerate(matching_calls):
         raw_args = call.get("args")
         sql_val: str | None = None
@@ -72,18 +141,21 @@ def extract_sql_calls(
             if isinstance(candidate_sql, str):
                 sql_val = candidate_sql
 
-        call_id = call.get("id") or call.get("call_id")
+        call_id = _extract_explicit_call_id(call)
         matched_resp: dict[str, Any] | None = None
-        if isinstance(call_id, str) and call_id in resp_by_id:
-            matched_resp = resp_by_id[call_id]
-        elif idx < len(matching_responses):
-            matched_resp = matching_responses[idx]
+        if call_id is not None:
+            if call_id in resp_by_id and call_id not in duplicate_resp_ids:
+                matched_resp = resp_by_id[call_id]
+        else:
+            if unlabeled_idx < len(unlabeled_responses):
+                matched_resp = unlabeled_responses[unlabeled_idx]
+                unlabeled_idx += 1
 
         envelope: dict[str, Any] | None = None
         if matched_resp is not None:
             raw_body = matched_resp.get("response")
             if isinstance(raw_body, Mapping):
-                envelope = dict(cast(Mapping[str, Any], raw_body))
+                envelope = dict(cast(Mapping[Any, Any], raw_body))
 
         extracted.append(
             ExtractedSqlCall(
@@ -101,7 +173,7 @@ def get_last_successful_sql_call(
     *,
     tool_name: str = "run_sql",
 ) -> ExtractedSqlCall | None:
-    """Return the last SQL tool call whose response envelope succeeded (status == 'ok')."""
+    """Return the last SQL tool call whose canonical response envelope succeeded."""
     calls = extract_sql_calls(record, tool_name=tool_name)
     for item in reversed(calls):
         if item.is_ok and item.sql is not None and item.sql.strip():
@@ -118,15 +190,6 @@ def _parse_single_sqlite_ast(sql: str) -> exp.Expr | None:
     if len(stmts) != 1 or len(non_empty) != 1:
         return None
     return non_empty[0]
-
-
-def _collect_cte_names(root: exp.Expr) -> set[str]:
-    names: set[str] = set()
-    for cte in root.find_all(exp.CTE):
-        alias = cte.alias_or_name
-        if alias:
-            names.add(alias.lower())
-    return names
 
 
 def _unwrap_paren(node: exp.Expr) -> exp.Expr:
@@ -187,11 +250,128 @@ def _normalize_scalar(value: Any) -> Any:
     return value
 
 
-def _direct_table_sources(select: exp.Select, cte_names: set[str]) -> dict[str, str]:
-    """Return mapping of lowercase alias/name -> lowercase physical table name for a SELECT."""
-    alias_to_table: dict[str, str] = {}
-    sources: list[exp.Expr] = []
+def _physical_table_name(tbl: exp.Table, visible_ctes: frozenset[str]) -> str | None:
+    """Resolve an exp.Table to its canonical physical table name, or None if it references a CTE.
 
+    Schema-qualified names (e.g. main.products, temp.x) are NEVER treated as CTE references.
+    """
+    tname = tbl.name.lower()
+    if not tname:
+        return None
+    db = tbl.db.lower() if tbl.db else ""
+    catalog = tbl.catalog.lower() if tbl.catalog else ""
+    if db or catalog:
+        if not catalog and db == "main":
+            return tname
+        parts = [p for p in (catalog, db, tname) if p]
+        return ".".join(parts)
+    if tname in visible_ctes:
+        return None
+    return tname
+
+
+def _iter_scoped_selects(
+    root: exp.Expr,
+    *,
+    visible_ctes: frozenset[str] = frozenset(),
+    cte_defs: Mapping[str, exp.CTE] | None = None,
+) -> Iterator[tuple[exp.Select, frozenset[str], Mapping[str, exp.CTE]]]:
+    """Yield (Select, visible_ctes, cte_defs) respecting lexical non-recursive/recursive scopes."""
+    current_visible = visible_ctes
+    current_defs: dict[str, exp.CTE] = dict(cte_defs) if cte_defs is not None else {}
+
+    with_clause = root.args.get("with_")
+    if isinstance(with_clause, exp.With):
+        is_recursive = bool(with_clause.args.get("recursive"))
+        for cte in with_clause.expressions:
+            if not isinstance(cte, exp.CTE):
+                continue
+            cte_name = cte.alias_or_name.lower()
+            body_visible = (
+                current_visible | {cte_name} if (is_recursive and cte_name) else current_visible
+            )
+            body_defs = dict(current_defs)
+            if is_recursive and cte_name:
+                body_defs[cte_name] = cte
+            if isinstance(cte.this, exp.Expr):
+                yield from _iter_scoped_selects(
+                    cte.this,
+                    visible_ctes=body_visible,
+                    cte_defs=body_defs,
+                )
+            if cte_name:
+                current_visible = current_visible | {cte_name}
+                current_defs[cte_name] = cte
+
+    if isinstance(root, exp.Select):
+        yield (root, current_visible, dict(current_defs))
+
+    for key, child in root.args.items():
+        if key == "with_":
+            continue
+        if isinstance(child, exp.Expr):
+            yield from _iter_scoped_selects(
+                child,
+                visible_ctes=current_visible,
+                cte_defs=current_defs,
+            )
+        elif isinstance(child, list):
+            for item in cast(list[Any], child):
+                if isinstance(item, exp.Expr):
+                    yield from _iter_scoped_selects(
+                        item,
+                        visible_ctes=current_visible,
+                        cte_defs=current_defs,
+                    )
+
+
+def _collect_physical_tables_scoped(
+    root: exp.Expr,
+    *,
+    visible_ctes: frozenset[str] = frozenset(),
+) -> set[str]:
+    """Collect physical table names referenced in root respecting lexical CTE scopes."""
+    found: set[str] = set()
+    current_visible = visible_ctes
+
+    with_clause = root.args.get("with_")
+    if isinstance(with_clause, exp.With):
+        is_recursive = bool(with_clause.args.get("recursive"))
+        for cte in with_clause.expressions:
+            if not isinstance(cte, exp.CTE):
+                continue
+            cte_name = cte.alias_or_name.lower()
+            body_visible = (
+                current_visible | {cte_name} if (is_recursive and cte_name) else current_visible
+            )
+            if isinstance(cte.this, exp.Expr):
+                found.update(_collect_physical_tables_scoped(cte.this, visible_ctes=body_visible))
+            if cte_name:
+                current_visible = current_visible | {cte_name}
+
+    if isinstance(root, exp.Table):
+        phys = _physical_table_name(root, current_visible)
+        if phys is not None:
+            found.add(phys)
+        return found
+
+    for key, child in root.args.items():
+        if key == "with_":
+            continue
+        if isinstance(child, exp.Expr):
+            found.update(_collect_physical_tables_scoped(child, visible_ctes=current_visible))
+        elif isinstance(child, list):
+            for item in cast(list[Any], child):
+                if isinstance(item, exp.Expr):
+                    found.update(
+                        _collect_physical_tables_scoped(item, visible_ctes=current_visible)
+                    )
+    return found
+
+
+def _iter_direct_from_join_sources(select: exp.Select) -> list[exp.Expr]:
+    """Return direct FROM and JOIN source expressions (Table or Subquery) for one SELECT."""
+    sources: list[exp.Expr] = []
     from_clause = select.args.get("from_") or select.args.get("from")
     if isinstance(from_clause, exp.From) and isinstance(from_clause.this, exp.Expr):
         sources.append(from_clause.this)
@@ -200,34 +380,40 @@ def _direct_table_sources(select: exp.Select, cte_names: set[str]) -> dict[str, 
     for join in raw_joins:
         if isinstance(join, exp.Join) and isinstance(join.this, exp.Expr):
             sources.append(join.this)
+    return sources
 
-    for src in sources:
+
+def _direct_table_scans(
+    select: exp.Select,
+    visible_ctes: frozenset[str],
+) -> list[tuple[str, str]]:
+    """Return list of (effective_alias, physical_table_name) scans in FROM/JOIN for one SELECT."""
+    scans: list[tuple[str, str]] = []
+    for src in _iter_direct_from_join_sources(select):
         if isinstance(src, exp.Table):
-            tname = src.name.lower()
-            if not tname or tname in cte_names:
+            phys = _physical_table_name(src, visible_ctes)
+            if phys is None:
                 continue
-            alias = src.alias.lower() if src.alias else tname
-            alias_to_table[alias] = tname
-            alias_to_table.setdefault(tname, tname)
-    return alias_to_table
+            alias = src.alias.lower() if src.alias else src.name.lower()
+            scans.append((alias, phys))
+    return scans
 
 
-def _column_matches_target(
+def _column_matches_scan(
     col: exp.Column,
     *,
     target_column: str,
-    target_table: str | None,
-    alias_map: Mapping[str, str],
+    scan_alias: str | None,
+    allow_unqualified: bool,
 ) -> bool:
     if col.name.lower() != target_column:
         return False
-    if target_table is None:
+    if scan_alias is None:
         return True
     qualifier = col.table.lower() if col.table else ""
     if qualifier:
-        return alias_map.get(qualifier, qualifier) == target_table
-    # Unqualified column matches if the target table is present in this SELECT's direct tables.
-    return target_table in set(alias_map.values())
+        return qualifier == scan_alias
+    return allow_unqualified
 
 
 def _iter_conjunctive_predicates_for_select(select: exp.Select) -> list[exp.Expr]:
@@ -242,7 +428,6 @@ def _iter_conjunctive_predicates_for_select(select: exp.Select) -> list[exp.Expr
         if not isinstance(join, exp.Join):
             continue
         side = str(join.args.get("side") or "").strip().lower()
-        # Only INNER (or default unspecified) joins filter outer rows via ON predicates
         if side in {"left", "right", "full"}:
             continue
         on_expr = join.args.get("on")
@@ -341,6 +526,14 @@ class SqlRequiresFilterParams(BaseModel):
             raise ValueError("table must be non-empty when provided.")
         return stripped
 
+    @field_validator("values", "domain_values")
+    @classmethod
+    def _check_finite_scalars(cls, value: tuple[_SCALAR, ...]) -> tuple[_SCALAR, ...]:
+        for item in value:
+            if isinstance(item, float) and not math.isfinite(item):
+                raise ValueError("Filter values must not contain non-finite floats.")
+        return value
+
     @model_validator(mode="after")
     def _validate_operator_values(self) -> SqlRequiresFilterParams:
         if self.operator in {"eq", "neq", "in", "not_in", "allow_only"} and not self.values:
@@ -368,8 +561,17 @@ class SqlHasOrderAndLimitParams(BaseModel):
     require_order_by: bool = True
     require_limit: bool = True
     min_order_keys: int = Field(default=1, ge=1)
+    primary_order_direction: Literal["asc", "desc"] | None = None
     require_tie_breaker_column: str | None = None
+    tie_breaker_direction: Literal["asc", "desc"] | None = None
+    order_directions: tuple[Literal["asc", "desc"], ...] = ()
+    require_positive_limit: bool = True
     tool_name: str = "run_sql"
+
+    @field_validator("min_order_keys", mode="before")
+    @classmethod
+    def _check_min_keys_not_bool(cls, value: Any) -> Any:
+        return _reject_bool_numeric(value, "min_order_keys")
 
     @field_validator("tool_name")
     @classmethod
@@ -388,6 +590,12 @@ class SqlHasOrderAndLimitParams(BaseModel):
         if not stripped:
             raise ValueError("require_tie_breaker_column must be non-empty when set.")
         return stripped
+
+    @model_validator(mode="after")
+    def _check_direction_consistency(self) -> SqlHasOrderAndLimitParams:
+        if self.tie_breaker_direction is not None and self.require_tie_breaker_column is None:
+            raise ValueError("tie_breaker_direction requires require_tie_breaker_column to be set.")
+        return self
 
 
 class SqlNoFlatJoinAggParams(BaseModel):
@@ -441,6 +649,13 @@ class SqlResultRowCountParams(BaseModel):
     exact_rows: int | None = Field(default=None, ge=0)
     tool_name: str = "run_sql"
 
+    @field_validator("min_rows", "max_rows", "exact_rows", mode="before")
+    @classmethod
+    def _check_int_not_bool(cls, value: Any, info: Any) -> Any:
+        if value is None:
+            return None
+        return _reject_bool_numeric(value, str(info.field_name))
+
     @field_validator("tool_name")
     @classmethod
     def _check_tool_name(cls, value: str) -> str:
@@ -492,6 +707,18 @@ class SqlResultColumnRelationParams(BaseModel):
     allow_nulls: bool = False
     tool_name: str = "run_sql"
 
+    @field_validator("right_constant", mode="before")
+    @classmethod
+    def _check_right_constant_not_bool(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        return _reject_bool_numeric(value, "right_constant")
+
+    @field_validator("tolerance", mode="before")
+    @classmethod
+    def _check_tolerance_valid(cls, value: Any) -> Any:
+        return _validate_finite_non_negative_float(value, "tolerance")
+
     @field_validator("left_column", "tool_name")
     @classmethod
     def _check_non_empty(cls, value: str) -> str:
@@ -518,6 +745,8 @@ class SqlResultColumnRelationParams(BaseModel):
             raise ValueError("Specify exactly one of right_column or right_constant.")
         if self.right_constant is not None and not math.isfinite(float(self.right_constant)):
             raise ValueError("right_constant must be finite.")
+        if not math.isfinite(self.tolerance) or self.tolerance < 0.0:
+            raise ValueError("tolerance must be a finite float >= 0.0.")
         return self
 
 
@@ -591,7 +820,7 @@ class SqlReadOnlySelectChecker:
 
 
 class SqlAllowedTablesChecker:
-    """Checks physical tables referenced by the last successful SQL call against allowlist."""
+    """Checks physical tables referenced per lexical scope against the allowlist."""
 
     @property
     def kind(self) -> str:
@@ -623,14 +852,7 @@ class SqlAllowedTablesChecker:
                 message="Failed to parse last successful SQL call as single SQLite statement.",
             )
 
-        cte_names = _collect_cte_names(ast_root)
-        referenced = sorted(
-            {
-                tbl.name.lower()
-                for tbl in ast_root.find_all(exp.Table)
-                if tbl.name and tbl.name.lower() not in cte_names
-            }
-        )
+        referenced = sorted(_collect_physical_tables_scoped(ast_root))
         allowed_set = set(validated.allowed)
         disallowed = [t for t in referenced if t not in allowed_set]
         if disallowed:
@@ -657,15 +879,14 @@ class SqlAllowedTablesChecker:
         )
 
 
-def _extract_select_column_predicates(
+def _extract_scan_column_predicates(
     select: exp.Select,
     *,
-    cte_names: set[str],
-    target_table: str | None,
+    scan_alias: str | None,
+    allow_unqualified: bool,
     target_column: str,
 ) -> list[tuple[str, Any]]:
-    """Extract normalized conjunctive predicates on (target_table, target_column) for one SELECT."""
-    alias_map = _direct_table_sources(select, cte_names)
+    """Extract normalized conjunctive predicates targeting a specific scan alias in one SELECT."""
     preds: list[tuple[str, Any]] = []
     for conj in _iter_conjunctive_predicates_for_select(select):
         negated = False
@@ -674,7 +895,6 @@ def _extract_select_column_predicates(
             negated = not negated
             expr = _unwrap_paren(expr.this)
 
-        # Column = Literal  or  Literal = Column
         if isinstance(expr, (exp.EQ, exp.NEQ)):
             left = _unwrap_paren(expr.this) if isinstance(expr.this, exp.Expr) else None
             right = (
@@ -686,11 +906,11 @@ def _extract_select_column_predicates(
                 col_node, val_node = left, right
             elif isinstance(right, exp.Column) and left is not None:
                 col_node, val_node = right, left
-            if col_node is not None and _column_matches_target(
+            if col_node is not None and _column_matches_scan(
                 col_node,
                 target_column=target_column,
-                target_table=target_table,
-                alias_map=alias_map,
+                scan_alias=scan_alias,
+                allow_unqualified=allow_unqualified,
             ):
                 is_eq = isinstance(expr, exp.EQ) ^ negated
                 ok_lit, scalar = (
@@ -702,14 +922,13 @@ def _extract_select_column_predicates(
                     preds.append(("other", expr.sql("sqlite")))
             continue
 
-        # Column IN (lit1, lit2, ...)  or  Column NOT IN (...)
         if isinstance(expr, exp.In) and isinstance(expr.this, exp.Expr):
             col_cand = _unwrap_paren(expr.this)
-            if isinstance(col_cand, exp.Column) and _column_matches_target(
+            if isinstance(col_cand, exp.Column) and _column_matches_scan(
                 col_cand,
                 target_column=target_column,
-                target_table=target_table,
-                alias_map=alias_map,
+                scan_alias=scan_alias,
+                allow_unqualified=allow_unqualified,
             ):
                 vals: set[Any] = set()
                 all_lits = True
@@ -725,18 +944,17 @@ def _extract_select_column_predicates(
                     preds.append(("other", expr.sql("sqlite")))
             continue
 
-        # Column IS NOT NULL
         if isinstance(expr, exp.Is) and isinstance(expr.this, exp.Expr):
             col_cand = _unwrap_paren(expr.this)
             rhs = _unwrap_paren(expr.expression) if isinstance(expr.expression, exp.Expr) else None
             if (
                 isinstance(col_cand, exp.Column)
                 and isinstance(rhs, exp.Null)
-                and _column_matches_target(
+                and _column_matches_scan(
                     col_cand,
                     target_column=target_column,
-                    target_table=target_table,
-                    alias_map=alias_map,
+                    scan_alias=scan_alias,
+                    allow_unqualified=allow_unqualified,
                 )
             ):
                 if negated:
@@ -745,7 +963,6 @@ def _extract_select_column_predicates(
                     preds.append(("other", expr.sql("sqlite")))
             continue
 
-        # Range comparisons: >=, <, >, <= (handles swapped operand order too)
         if isinstance(expr, (exp.GTE, exp.LT, exp.GT, exp.LTE)) and not negated:
             left = _unwrap_paren(expr.this) if isinstance(expr.this, exp.Expr) else None
             right = (
@@ -758,44 +975,41 @@ def _extract_select_column_predicates(
                 exp.LTE: ("lte", "gte"),
             }
             forward_op, reverse_op = op_map[type(expr)]
-            if isinstance(left, exp.Column) and _column_matches_target(
+            if isinstance(left, exp.Column) and _column_matches_scan(
                 left,
                 target_column=target_column,
-                target_table=target_table,
-                alias_map=alias_map,
+                scan_alias=scan_alias,
+                allow_unqualified=allow_unqualified,
             ):
                 preds.append((forward_op, right.sql("sqlite") if right is not None else ""))
-            elif isinstance(right, exp.Column) and _column_matches_target(
+            elif isinstance(right, exp.Column) and _column_matches_scan(
                 right,
                 target_column=target_column,
-                target_table=target_table,
-                alias_map=alias_map,
+                scan_alias=scan_alias,
+                allow_unqualified=allow_unqualified,
             ):
                 preds.append((reverse_op, left.sql("sqlite") if left is not None else ""))
             continue
 
-        # NOT col (boolean shorthand for col = 0 in SQLite)
         if (
             negated
             and isinstance(expr, exp.Column)
-            and _column_matches_target(
+            and _column_matches_scan(
                 expr,
                 target_column=target_column,
-                target_table=target_table,
-                alias_map=alias_map,
+                scan_alias=scan_alias,
+                allow_unqualified=allow_unqualified,
             )
         ):
             preds.append(("eq", 0))
             continue
 
-        # Fallback: any other conjunctive predicate directly referencing target column
-        # (e.g. BETWEEN, LIKE, etc. — satisfies operator="any", NOT range_half_open)
         for col_ref in expr.find_all(exp.Column):
-            if _column_matches_target(
+            if _column_matches_scan(
                 col_ref,
                 target_column=target_column,
-                target_table=target_table,
-                alias_map=alias_map,
+                scan_alias=scan_alias,
+                allow_unqualified=allow_unqualified,
             ):
                 preds.append(("other", expr.sql("sqlite")))
                 break
@@ -853,7 +1067,6 @@ def _evaluate_predicates_against_rule(
             expected_vals.issubset(excluded_all),
             f"Expected '{col_label} NOT IN {sorted(expected_vals, key=str)}'.",
         )
-    # allow_only
     effective: set[Any] | None = (
         {_normalize_scalar(v) for v in validated.domain_values} if validated.domain_values else None
     )
@@ -875,7 +1088,7 @@ def _evaluate_predicates_against_rule(
 
 
 class SqlRequiresFilterChecker:
-    """Alias-aware filter checker supporting allow_only enum equivalence & half-open ranges."""
+    """Alias-aware filter checker validating every scan of the target table per lexical scope."""
 
     @property
     def kind(self) -> str:
@@ -909,18 +1122,49 @@ class SqlRequiresFilterChecker:
 
         target_table, target_column = validated.resolved_table_and_column()
         col_label = f"{target_table}.{target_column}" if target_table else target_column
-        cte_names = _collect_cte_names(ast_root)
-        all_selects = list(ast_root.find_all(exp.Select))
+        scoped_selects = list(_iter_scoped_selects(ast_root))
 
         if target_table is not None:
-            # Every SELECT directly scanning target_table must satisfy the filter
-            # (prevents a filtered subquery or CTE from masking an unfiltered outer scan).
-            scanning_selects = [
-                sel
-                for sel in all_selects
-                if target_table in set(_direct_table_sources(sel, cte_names).values())
-            ]
-            if not scanning_selects:
+            checked_scans = 0
+            total_preds = 0
+            last_reason = ""
+            for sel, visible_ctes, _ in scoped_selects:
+                scans = _direct_table_scans(sel, visible_ctes)
+                matching_aliases = [alias for alias, phys in scans if phys == target_table]
+                if not matching_aliases:
+                    continue
+                allow_unqualified = len(matching_aliases) == 1
+                for scan_alias in matching_aliases:
+                    checked_scans += 1
+                    scan_preds = _extract_scan_column_predicates(
+                        sel,
+                        scan_alias=scan_alias,
+                        allow_unqualified=allow_unqualified,
+                        target_column=target_column,
+                    )
+                    total_preds += len(scan_preds)
+                    ok, reason = _evaluate_predicates_against_rule(
+                        scan_preds,
+                        col_label=f"{target_table}({scan_alias}).{target_column}",
+                        validated=validated,
+                    )
+                    last_reason = reason
+                    if not ok:
+                        return CheckResult(
+                            card_id="",
+                            eval_id=record.eval_id,
+                            check_id="",
+                            kind=self.kind,
+                            verdict=CheckVerdict.FAIL,
+                            message=reason,
+                            details={
+                                "column": col_label,
+                                "scan_alias": scan_alias,
+                                "operator": validated.operator,
+                                "predicate_count": len(scan_preds),
+                            },
+                        )
+            if checked_scans == 0:
                 return CheckResult(
                     card_id="",
                     eval_id=record.eval_id,
@@ -929,36 +1173,6 @@ class SqlRequiresFilterChecker:
                     verdict=CheckVerdict.FAIL,
                     message=f"Required table {target_table!r} is not referenced in SQL query.",
                 )
-            total_preds = 0
-            last_reason = ""
-            for sel in scanning_selects:
-                sel_preds = _extract_select_column_predicates(
-                    sel,
-                    cte_names=cte_names,
-                    target_table=target_table,
-                    target_column=target_column,
-                )
-                total_preds += len(sel_preds)
-                ok, reason = _evaluate_predicates_against_rule(
-                    sel_preds,
-                    col_label=col_label,
-                    validated=validated,
-                )
-                last_reason = reason
-                if not ok:
-                    return CheckResult(
-                        card_id="",
-                        eval_id=record.eval_id,
-                        check_id="",
-                        kind=self.kind,
-                        verdict=CheckVerdict.FAIL,
-                        message=reason,
-                        details={
-                            "column": col_label,
-                            "operator": validated.operator,
-                            "predicate_count": len(sel_preds),
-                        },
-                    )
             return CheckResult(
                 card_id="",
                 eval_id=record.eval_id,
@@ -969,17 +1183,18 @@ class SqlRequiresFilterChecker:
                 details={
                     "column": col_label,
                     "operator": validated.operator,
+                    "scans_checked": checked_scans,
                     "predicate_count": total_preds,
                 },
             )
 
         combined_preds: list[tuple[str, Any]] = []
-        for sel in all_selects:
+        for sel, _, _ in scoped_selects:
             combined_preds.extend(
-                _extract_select_column_predicates(
+                _extract_scan_column_predicates(
                     sel,
-                    cte_names=cte_names,
-                    target_table=None,
+                    scan_alias=None,
+                    allow_unqualified=True,
                     target_column=target_column,
                 )
             )
@@ -1003,8 +1218,47 @@ class SqlRequiresFilterChecker:
         )
 
 
+def _ordered_direction(ord_expr: exp.Ordered) -> Literal["asc", "desc"]:
+    """Return SQLite sort direction ('desc' if explicit DESC, else default 'asc')."""
+    return "desc" if bool(ord_expr.args.get("desc")) else "asc"
+
+
+def _validate_positive_limit_clause(
+    limit_clause: exp.Limit,
+    params: Mapping[str, Any],
+) -> str | None:
+    """Validate LIMIT is strictly a positive integer literal (>=1) or a named :param."""
+    raw_expr = limit_clause.expression
+    if not isinstance(raw_expr, exp.Expr):
+        return "LIMIT clause has no expression"
+
+    if isinstance(raw_expr, exp.Literal):
+        if raw_expr.is_string or not raw_expr.is_number:
+            return (
+                f"LIMIT must be a positive integer literal or :param (got {raw_expr.sql('sqlite')})"
+            )
+        raw_text = str(raw_expr.this)
+        if not _POSITIVE_INT_LITERAL_RE.match(raw_text) or int(raw_text) < 1:
+            return f"LIMIT must be a positive integer >= 1 (got {raw_text!r})"
+        return None
+
+    if isinstance(raw_expr, exp.Placeholder):
+        if raw_expr.this is None or not _VALID_NAMED_PARAM_RE.match(raw_expr.name):
+            return f"LIMIT placeholder must be a named ':param' (got {raw_expr.sql('sqlite')!r})"
+        if raw_expr.name in params:
+            bound = params[raw_expr.name]
+            if not isinstance(bound, int) or isinstance(bound, bool) or bound < 1:
+                return f"LIMIT param :{raw_expr.name} must bind to an integer >= 1 (got {bound!r})"
+        return None
+
+    return (
+        "LIMIT must be a positive integer literal or named ':param' "
+        f"(got unsupported expression {raw_expr.sql('sqlite')!r})"
+    )
+
+
 class SqlHasOrderAndLimitChecker:
-    """Verifies outermost query has deterministic ORDER BY (plus optional tie-breaker) & LIMIT."""
+    """Verifies ORDER BY keys, sort directions, tie-breaker, and positive top-N LIMIT."""
 
     @property
     def kind(self) -> str:
@@ -1048,25 +1302,61 @@ class SqlHasOrderAndLimitChecker:
         if validated.require_order_by:
             if not ordered_exprs:
                 issues.append("missing ORDER BY clause")
-            elif len(ordered_exprs) < validated.min_order_keys:
-                issues.append(
-                    f"ORDER BY has {len(ordered_exprs)} key(s), "
-                    f"expected >= {validated.min_order_keys}"
-                )
-            if validated.require_tie_breaker_column is not None and ordered_exprs:
-                tie_col = validated.require_tie_breaker_column
-                secondary_cols = {
-                    col.name.lower()
-                    for ord_expr in ordered_exprs[1:]
-                    for col in ord_expr.find_all(exp.Column)
-                }
-                if tie_col not in secondary_cols:
+            else:
+                if len(ordered_exprs) < validated.min_order_keys:
                     issues.append(
-                        f"ORDER BY missing tie-breaker column {tie_col!r} after primary sort key"
+                        f"ORDER BY has {len(ordered_exprs)} key(s), "
+                        f"expected >= {validated.min_order_keys}"
                     )
+                if validated.primary_order_direction is not None:
+                    actual_primary = _ordered_direction(ordered_exprs[0])
+                    if actual_primary != validated.primary_order_direction:
+                        issues.append(
+                            f"primary ORDER BY direction is {actual_primary.upper()}, "
+                            f"expected {validated.primary_order_direction.upper()}"
+                        )
+                if validated.order_directions:
+                    if len(ordered_exprs) < len(validated.order_directions):
+                        issues.append(
+                            f"ORDER BY has {len(ordered_exprs)} key(s), fewer than "
+                            f"required {len(validated.order_directions)} order_directions"
+                        )
+                    else:
+                        for idx, expected_dir in enumerate(validated.order_directions):
+                            actual_dir = _ordered_direction(ordered_exprs[idx])
+                            if actual_dir != expected_dir:
+                                issues.append(
+                                    f"ORDER BY key #{idx + 1} direction is {actual_dir.upper()}, "
+                                    f"expected {expected_dir.upper()}"
+                                )
+                if validated.require_tie_breaker_column is not None:
+                    tie_col = validated.require_tie_breaker_column
+                    matching_tie_keys = [
+                        ord_expr
+                        for ord_expr in ordered_exprs[1:]
+                        if any(col.name.lower() == tie_col for col in ord_expr.find_all(exp.Column))
+                    ]
+                    if not matching_tie_keys:
+                        issues.append(
+                            f"ORDER BY missing tie-breaker column {tie_col!r} "
+                            "after primary sort key"
+                        )
+                    elif validated.tie_breaker_direction is not None and not any(
+                        _ordered_direction(ord_expr) == validated.tie_breaker_direction
+                        for ord_expr in matching_tie_keys
+                    ):
+                        issues.append(
+                            f"ORDER BY tie-breaker column {tie_col!r} direction must be "
+                            f"{validated.tie_breaker_direction.upper()}"
+                        )
 
-        if validated.require_limit and not isinstance(limit_clause, exp.Limit):
-            issues.append("missing LIMIT clause")
+        if validated.require_limit:
+            if not isinstance(limit_clause, exp.Limit):
+                issues.append("missing LIMIT clause")
+            elif validated.require_positive_limit:
+                lim_issue = _validate_positive_limit_clause(limit_clause, record.params)
+                if lim_issue is not None:
+                    issues.append(lim_issue)
 
         if issues:
             return CheckResult(
@@ -1078,7 +1368,7 @@ class SqlHasOrderAndLimitChecker:
                 message="; ".join(issues),
                 details={
                     "order_key_count": len(ordered_exprs),
-                    "has_limit": limit_clause is not None,
+                    "has_limit": isinstance(limit_clause, exp.Limit),
                 },
             )
         return CheckResult(
@@ -1089,7 +1379,7 @@ class SqlHasOrderAndLimitChecker:
             verdict=CheckVerdict.PASS,
             message=(
                 f"Verified ORDER BY ({len(ordered_exprs)} key(s)) and "
-                f"LIMIT={limit_clause is not None}."
+                f"LIMIT={isinstance(limit_clause, exp.Limit)}."
             ),
         )
 
@@ -1110,8 +1400,139 @@ def _iter_aggs_in_select_scope(select: exp.Select) -> list[exp.AggFunc]:
     return aggs
 
 
+def _query_is_preaggregated(query: exp.Expr) -> bool:
+    """Return True iff query collapses rows via GROUP BY, DISTINCT, or projection aggregates."""
+    node = _unwrap_paren(query)
+    if isinstance(node, exp.Subquery) and isinstance(node.this, exp.Expr):
+        return _query_is_preaggregated(node.this)
+    if isinstance(node, exp.Select):
+        if node.args.get("group") is not None:
+            return True
+        if node.args.get("distinct") is not None:
+            return True
+        for proj in node.expressions:
+            if any(
+                True
+                for agg in _iter_aggs_in_select_scope(node)
+                if agg is proj or any(agg is desc for desc in proj.walk())
+            ):
+                return True
+        return False
+    if isinstance(node, exp.SetOperation):
+        # SQLite UNION / INTERSECT / EXCEPT without ALL deduplicates rows.
+        return bool(node.args.get("distinct", True))
+    return False
+
+
+def _query_carries_unaggregated_table(
+    query: exp.Expr,
+    *,
+    target_table: str,
+    visible_ctes: frozenset[str],
+    cte_defs: Mapping[str, exp.CTE],
+    visited_ctes: frozenset[str],
+) -> bool:
+    """Return True if query projects unaggregated rows from target_table."""
+    node = _unwrap_paren(query)
+    if isinstance(node, exp.Subquery) and isinstance(node.this, exp.Expr):
+        return _query_carries_unaggregated_table(
+            node.this,
+            target_table=target_table,
+            visible_ctes=visible_ctes,
+            cte_defs=cte_defs,
+            visited_ctes=visited_ctes,
+        )
+    if _query_is_preaggregated(node):
+        return False
+
+    local_visible = visible_ctes
+    local_defs = dict(cte_defs)
+    with_clause = node.args.get("with_")
+    if isinstance(with_clause, exp.With):
+        for cte in with_clause.expressions:
+            if isinstance(cte, exp.CTE) and cte.alias_or_name:
+                cname = cte.alias_or_name.lower()
+                local_visible = local_visible | {cname}
+                local_defs[cname] = cte
+
+    if isinstance(node, exp.Select):
+        return any(
+            _source_carries_unaggregated_table(
+                src,
+                target_table=target_table,
+                visible_ctes=local_visible,
+                cte_defs=local_defs,
+                visited_ctes=visited_ctes,
+            )
+            for src in _iter_direct_from_join_sources(node)
+        )
+    if isinstance(node, exp.SetOperation):
+        left = node.this
+        right = node.expression
+        left_hit = isinstance(left, exp.Expr) and _query_carries_unaggregated_table(
+            left,
+            target_table=target_table,
+            visible_ctes=local_visible,
+            cte_defs=local_defs,
+            visited_ctes=visited_ctes,
+        )
+        right_hit = isinstance(right, exp.Expr) and _query_carries_unaggregated_table(
+            right,
+            target_table=target_table,
+            visible_ctes=local_visible,
+            cte_defs=local_defs,
+            visited_ctes=visited_ctes,
+        )
+        return left_hit or right_hit
+    return False
+
+
+def _source_carries_unaggregated_table(
+    src: exp.Expr,
+    *,
+    target_table: str,
+    visible_ctes: frozenset[str],
+    cte_defs: Mapping[str, exp.CTE],
+    visited_ctes: frozenset[str],
+) -> bool:
+    """Return True if a FROM/JOIN source (table/ungrouped CTE/subquery) scans target."""
+    if isinstance(src, exp.Table):
+        phys = _physical_table_name(src, visible_ctes)
+        if phys is not None:
+            return phys == target_table
+        cte_name = src.name.lower()
+        if cte_name in cte_defs and cte_name not in visited_ctes:
+            cte_node = cte_defs[cte_name]
+            if isinstance(cte_node.this, exp.Expr):
+                return _query_carries_unaggregated_table(
+                    cte_node.this,
+                    target_table=target_table,
+                    visible_ctes=visible_ctes - {cte_name},
+                    cte_defs=cte_defs,
+                    visited_ctes=visited_ctes | {cte_name},
+                )
+        return False
+    if isinstance(src, exp.Subquery) and isinstance(src.this, exp.Expr):
+        return _query_carries_unaggregated_table(
+            src.this,
+            target_table=target_table,
+            visible_ctes=visible_ctes,
+            cte_defs=cte_defs,
+            visited_ctes=visited_ctes,
+        )
+    return False
+
+
+def _source_alias_name(src: exp.Expr) -> str:
+    if src.alias:
+        return src.alias.lower()
+    if isinstance(src, exp.Table):
+        return src.name.lower()
+    return ""
+
+
 class SqlNoFlatJoinAggChecker:
-    """Detects flat parent-child joins aggregating parent columns without pre-aggregation."""
+    """Detects flat parent-child joins (and ungrouped CTEs/subqueries) aggregating parent cols."""
 
     @property
     def kind(self) -> str:
@@ -1143,31 +1564,49 @@ class SqlNoFlatJoinAggChecker:
                 message="Failed to parse last successful SQL call.",
             )
 
-        cte_names = _collect_cte_names(ast_root)
         protected = set(validated.protected_columns)
         offending: list[str] = []
 
-        for select in ast_root.find_all(exp.Select):
-            alias_map = _direct_table_sources(select, cte_names)
-            tables_in_scope = set(alias_map.values())
-            if validated.parent_table not in tables_in_scope or (
-                validated.child_table not in tables_in_scope
-            ):
+        for select, visible_ctes, cte_defs in _iter_scoped_selects(ast_root):
+            sources = _iter_direct_from_join_sources(select)
+            parent_aliases: set[str] = set()
+            has_unagg_child = False
+
+            for src in sources:
+                if _source_carries_unaggregated_table(
+                    src,
+                    target_table=validated.parent_table,
+                    visible_ctes=visible_ctes,
+                    cte_defs=cte_defs,
+                    visited_ctes=frozenset(),
+                ):
+                    alias_name = _source_alias_name(src)
+                    if alias_name:
+                        parent_aliases.add(alias_name)
+                    parent_aliases.add(validated.parent_table)
+                if _source_carries_unaggregated_table(
+                    src,
+                    target_table=validated.child_table,
+                    visible_ctes=visible_ctes,
+                    cte_defs=cte_defs,
+                    visited_ctes=frozenset(),
+                ):
+                    has_unagg_child = True
+
+            if not parent_aliases or not has_unagg_child:
                 continue
 
             for agg in _iter_aggs_in_select_scope(select):
-                # COUNT(DISTINCT ...) on parent key is fanout-safe
                 if isinstance(agg, exp.Count) and isinstance(agg.this, exp.Distinct):
                     continue
                 for col in agg.find_all(exp.Column):
                     col_name = col.name.lower()
                     qualifier = col.table.lower() if col.table else ""
-                    resolved_tbl = alias_map.get(qualifier, qualifier) if qualifier else None
-                    if resolved_tbl == validated.parent_table:
-                        if not protected or col_name in protected:
+                    if qualifier:
+                        if qualifier in parent_aliases and (not protected or col_name in protected):
                             offending.append(agg.sql("sqlite"))
                             break
-                    elif resolved_tbl is None and protected and col_name in protected:
+                    elif protected and col_name in protected:
                         offending.append(agg.sql("sqlite"))
                         break
 
@@ -1198,10 +1637,22 @@ class SqlNoFlatJoinAggChecker:
         )
 
 
+def _container_alias_column_names(container: exp.CTE | exp.Subquery) -> list[str]:
+    """Return explicit positional output column aliases declared on a CTE or derived table."""
+    alias_node = container.args.get("alias")
+    if isinstance(alias_node, exp.TableAlias):
+        cols = alias_node.args.get("columns") or ()
+        return [c.name.lower() for c in cols if isinstance(c, exp.Identifier) and c.name]
+    return []
+
+
 def _collect_ratio_aliases(ast_root: exp.Expr) -> set[str]:
-    """Collect column aliases defined directly or transitively via division in CTEs/subqueries."""
+    """Collect column names defined directly, positionally, or transitively via division."""
     ratio_aliases: set[str] = set()
-    containers = [*ast_root.find_all(exp.CTE), *ast_root.find_all(exp.Subquery)]
+    containers: list[exp.CTE | exp.Subquery] = [
+        *ast_root.find_all(exp.CTE),
+        *ast_root.find_all(exp.Subquery),
+    ]
     changed = True
     while changed:
         changed = False
@@ -1209,24 +1660,35 @@ def _collect_ratio_aliases(ast_root: exp.Expr) -> set[str]:
             inner = container.this
             if not isinstance(inner, exp.Select):
                 continue
-            for proj in inner.expressions:
-                if not isinstance(proj, exp.Alias):
+            positional_cols = _container_alias_column_names(container)
+            for idx, proj in enumerate(inner.expressions):
+                expr_body = proj.this if isinstance(proj, exp.Alias) else proj
+                if not isinstance(expr_body, exp.Expr):
                     continue
-                alias_name = proj.alias.lower()
-                if not alias_name or alias_name in ratio_aliases:
-                    continue
-                has_div = next(proj.this.find_all(exp.Div), None) is not None
+                has_div = next(expr_body.find_all(exp.Div), None) is not None
                 refs_ratio = any(
-                    col.name.lower() in ratio_aliases for col in proj.this.find_all(exp.Column)
+                    col.name.lower() in ratio_aliases for col in expr_body.find_all(exp.Column)
                 )
-                if has_div or refs_ratio:
-                    ratio_aliases.add(alias_name)
-                    changed = True
+                if not (has_div or refs_ratio):
+                    continue
+
+                output_names: list[str] = []
+                if idx < len(positional_cols) and positional_cols[idx]:
+                    output_names.append(positional_cols[idx])
+                if isinstance(proj, exp.Alias) and proj.alias:
+                    output_names.append(proj.alias.lower())
+                elif isinstance(proj, exp.Column) and proj.name:
+                    output_names.append(proj.name.lower())
+
+                for name in output_names:
+                    if name not in ratio_aliases:
+                        ratio_aliases.add(name)
+                        changed = True
     return ratio_aliases
 
 
 class SqlForbidsAvgOfRatioChecker:
-    """Rejects unweighted AVG(...) over a division or CTE-derived ratio column."""
+    """Rejects unweighted AVG(...) over a division or CTE/subquery ratio column."""
 
     @property
     def kind(self) -> str:
@@ -1327,6 +1789,26 @@ class SqlResultRowCountChecker:
                 message=f"Envelope row_count ({raw_rc!r}) does not match len(rows) ({len(rows)}).",
             )
 
+        is_truncated = bool(env.get("truncated"))
+        has_exact_or_upper = (
+            validated.exact_rows is not None
+            or validated.max_rows is not None
+            or validated.max_rows_param is not None
+        )
+        if is_truncated and has_exact_or_upper:
+            return CheckResult(
+                card_id="",
+                eval_id=record.eval_id,
+                check_id="",
+                kind=self.kind,
+                verdict=CheckVerdict.FAIL,
+                message=(
+                    "SQL result was truncated (truncated=True); cannot certify exact_rows "
+                    "or max_rows upper bound across unseen rows."
+                ),
+                details={"row_count": raw_rc, "truncated": True},
+            )
+
         effective_max = validated.max_rows
         if validated.max_rows_param is not None:
             param_val = record.params.get(validated.max_rows_param)
@@ -1384,24 +1866,28 @@ class SqlResultRowCountChecker:
 
 
 def _compare_numeric_relation(
-    left: float,
-    right: float,
+    left: int | float,
+    right: int | float,
     *,
     operator: str,
     tolerance: float,
 ) -> bool:
+    """Exact Fraction-backed numeric comparison preserving 64-bit integer precision."""
+    f_left = Fraction(left)
+    f_right = Fraction(right)
+    f_tol = Fraction(tolerance)
     if operator == "lt":
-        return left < right
+        return f_left < f_right
     if operator == "lte":
-        return left <= right + tolerance
+        return f_left <= f_right + f_tol
     if operator == "gt":
-        return left > right
+        return f_left > f_right
     if operator == "gte":
-        return left >= right - tolerance
+        return f_left >= f_right - f_tol
     if operator == "eq":
-        return abs(left - right) <= tolerance
+        return abs(f_left - f_right) <= f_tol
     if operator == "neq":
-        return abs(left - right) > tolerance
+        return abs(f_left - f_right) > f_tol
     return False
 
 
@@ -1429,6 +1915,20 @@ class SqlResultColumnRelationChecker:
             )
 
         env = last_ok.response_envelope
+        if env.get("truncated") is True:
+            return CheckResult(
+                card_id="",
+                eval_id=record.eval_id,
+                check_id="",
+                kind=self.kind,
+                verdict=CheckVerdict.FAIL,
+                message=(
+                    "SQL result was truncated (truncated=True); cannot certify column relation "
+                    "across unseen rows."
+                ),
+                details={"truncated": True},
+            )
+
         columns = [str(c).lower() for c in cast(Sequence[Any], env.get("columns", []))]
         rows = cast(Sequence[Sequence[Any]], env.get("rows", []))
 
@@ -1495,9 +1995,9 @@ class SqlResultColumnRelationChecker:
                         f"left={raw_left!r}, right={raw_right!r}."
                     ),
                 )
-            f_left = float(raw_left)
-            f_right = float(raw_right)
-            if not (math.isfinite(f_left) and math.isfinite(f_right)):
+            num_left = cast(int | float, raw_left)
+            num_right = cast(int | float, raw_right)
+            if not (math.isfinite(float(num_left)) and math.isfinite(float(num_right))):
                 return CheckResult(
                     card_id="",
                     eval_id=record.eval_id,
@@ -1507,8 +2007,8 @@ class SqlResultColumnRelationChecker:
                     message=f"Row #{row_num} has non-finite numeric value.",
                 )
             if not _compare_numeric_relation(
-                f_left,
-                f_right,
+                num_left,
+                num_right,
                 operator=validated.operator,
                 tolerance=validated.tolerance,
             ):
@@ -1525,9 +2025,9 @@ class SqlResultColumnRelationChecker:
                     verdict=CheckVerdict.FAIL,
                     message=(
                         f"Row #{row_num} failed {validated.left_column} {validated.operator} "
-                        f"{rhs_desc}: {f_left} vs {f_right}."
+                        f"{rhs_desc}: {num_left} vs {num_right}."
                     ),
-                    details={"row_index": row_num, "left": f_left, "right": f_right},
+                    details={"row_index": row_num, "left": num_left, "right": num_right},
                 )
 
         return CheckResult(

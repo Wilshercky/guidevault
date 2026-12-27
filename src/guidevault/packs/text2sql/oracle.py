@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import math
+import re
+import sqlite3
 from collections.abc import Mapping, Sequence
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -16,13 +19,20 @@ from guidevault.packs.text2sql.invariants import get_last_successful_sql_call
 from guidevault.packs.text2sql.sandbox import (
     DEFAULT_MAX_ROWS,
     DEFAULT_TIMEOUT_MS,
+    ReadOnlySnapshotSession,
     SqlReadOnlyViolationError,
-    execute_readonly_sql,
     validate_readonly_select_sql,
 )
 
 _STRICT_CONFIG = ConfigDict(frozen=True, extra="forbid")
 _VALID_COMPARISONS: frozenset[str] = frozenset({"exact_ordered", "unordered"})
+_VALID_NAMED_PARAM_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _reject_bool_numeric(value: Any, field_name: str) -> Any:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be an integer, not bool.")
+    return value
 
 
 class SqliteQueryOracleSpec(BaseModel):
@@ -37,6 +47,11 @@ class SqliteQueryOracleSpec(BaseModel):
     timeout_ms: int = Field(default=DEFAULT_TIMEOUT_MS, ge=1, le=60_000)
     max_rows: int = Field(default=DEFAULT_MAX_ROWS, ge=1, le=100_000)
 
+    @field_validator("timeout_ms", "max_rows", mode="before")
+    @classmethod
+    def _check_int_not_bool(cls, value: Any, info: Any) -> Any:
+        return _reject_bool_numeric(value, str(info.field_name))
+
     @field_validator("sql")
     @classmethod
     def _validate_oracle_sql(cls, value: str) -> str:
@@ -47,10 +62,16 @@ class SqliteQueryOracleSpec(BaseModel):
             ast_root = validate_readonly_select_sql(stripped)
         except SqlReadOnlyViolationError as exc:
             raise ValueError(f"Oracle SQL must be a single read-only SELECT: {exc}") from exc
+        for param_node in ast_root.find_all(exp.Parameter):
+            raise ValueError(
+                "Oracle SQL must use named ':param' bind placeholders, "
+                f"not {param_node.sql('sqlite')!r}."
+            )
         for placeholder in ast_root.find_all(exp.Placeholder):
-            if not placeholder.name:
+            if placeholder.this is None or not _VALID_NAMED_PARAM_RE.match(placeholder.name):
                 raise ValueError(
-                    "Oracle SQL must use named ':param' bind placeholders, not positional '?'."
+                    "Oracle SQL must use named ':param' bind placeholders, "
+                    f"not positional or unnamed {placeholder.sql('sqlite')!r}."
                 )
         return stripped
 
@@ -75,21 +96,26 @@ class SqliteQueryOracleSpec(BaseModel):
 
 def _extract_named_sql_params(sql: str) -> tuple[str, ...]:
     ast_root = validate_readonly_select_sql(sql)
-    names = {p.name for p in ast_root.find_all(exp.Placeholder) if p.name}
+    names = {
+        p.name
+        for p in ast_root.find_all(exp.Placeholder)
+        if p.this is not None and _VALID_NAMED_PARAM_RE.match(p.name)
+    }
     return tuple(sorted(names))
 
 
 def _values_equal(left: Any, right: Any, *, tolerance: float) -> bool:
+    """Compare two SQL cell values with exact 64-bit int precision and finite float tolerance."""
     if left is None or right is None:
         return left is None and right is None
     if isinstance(left, bool) or isinstance(right, bool):
         return type(left) is type(right) and left is right
     if isinstance(left, (int, float)) and isinstance(right, (int, float)):
-        fl = float(left)
-        fr = float(right)
-        if not (math.isfinite(fl) and math.isfinite(fr)):
+        if isinstance(left, float) and not math.isfinite(left):
             return False
-        return abs(fl - fr) <= tolerance
+        if isinstance(right, float) and not math.isfinite(right):
+            return False
+        return abs(Fraction(left) - Fraction(right)) <= Fraction(tolerance)
     if isinstance(left, (int, float)) or isinstance(right, (int, float)):
         return False
     return type(left) is type(right) and bool(left == right)
@@ -120,7 +146,6 @@ def _align_rows(
     if column_match == "positional":
         return [tuple(r) for r in cand_rows], None
 
-    # by_name mode: case-insensitive exact set match with no duplicate names
     cand_lower = [c.lower() for c in cand_cols]
     oracle_lower = [c.lower() for c in oracle_cols]
     if len(set(cand_lower)) != len(cand_lower):
@@ -136,6 +161,30 @@ def _align_rows(
     idx_map = [cand_lower.index(name) for name in oracle_lower]
     reordered = [tuple(row[i] for i in idx_map) for row in cand_rows]
     return reordered, None
+
+
+def _has_perfect_bipartite_matching(
+    adj: Sequence[Sequence[int]],
+    n: int,
+) -> tuple[bool, int | None]:
+    """Kuhn's augmenting-path bipartite matching for order-independent unordered row comparison."""
+    match_right: list[int] = [-1] * n
+
+    def _augment(u: int, visited: list[bool]) -> bool:
+        for v in adj[u]:
+            if visited[v]:
+                continue
+            visited[v] = True
+            if match_right[v] == -1 or _augment(match_right[v], visited):
+                match_right[v] = u
+                return True
+        return False
+
+    for u in range(n):
+        visited = [False] * n
+        if not _augment(u, visited):
+            return False, u
+    return True, None
 
 
 def _compare_row_sets(
@@ -162,25 +211,25 @@ def _compare_row_sets(
                 )
         return True, f"Matched {len(oracle_rows)} row(s) (exact_ordered, tolerance={tolerance})."
 
-    # Unordered multiset matching with tolerance
-    unmatched_indices = list(range(len(oracle_rows)))
-    for c_idx, crow in enumerate(cand_rows):
-        found_pos: int | None = None
-        for pos, o_idx in enumerate(unmatched_indices):
-            if _rows_equal(crow, oracle_rows[o_idx], tolerance=tolerance):
-                found_pos = pos
-                break
-        if found_pos is None:
-            return (
-                False,
-                f"Candidate row #{c_idx} {list(crow)!r} has no matching oracle row (unordered).",
-            )
-        unmatched_indices.pop(found_pos)
-    return True, f"Matched {len(oracle_rows)} row(s) (unordered, tolerance={tolerance})."
+    # Order-independent exact bipartite matching (Kuhn's augmenting-path algorithm)
+    n = len(cand_rows)
+    adj: list[list[int]] = [
+        [j for j in range(n) if _rows_equal(cand_rows[i], oracle_rows[j], tolerance=tolerance)]
+        for i in range(n)
+    ]
+    matched_all, unmatched_idx = _has_perfect_bipartite_matching(adj, n)
+    if not matched_all:
+        bad_idx = unmatched_idx if unmatched_idx is not None else 0
+        return (
+            False,
+            f"Candidate row #{bad_idx} {list(cand_rows[bad_idx])!r} could not be bijectively "
+            "matched to any oracle row (unordered).",
+        )
+    return True, f"Matched {n} row(s) (unordered, tolerance={tolerance})."
 
 
 class SqliteQueryOracleRunner:
-    """Dynamic Oracle re-executing candidate SQL and oracle SQL against one read-only snapshot."""
+    """Dynamic Oracle re-executing candidate SQL and oracle SQL inside one read-only snapshot."""
 
     @property
     def kind(self) -> str:
@@ -216,6 +265,22 @@ class SqliteQueryOracleRunner:
                 ),
             )
 
+        if (
+            isinstance(tolerance, bool)
+            or not isinstance(tolerance, (int, float))  # pyright: ignore[reportUnnecessaryIsInstance]
+            or not math.isfinite(float(tolerance))
+            or float(tolerance) < 0.0
+        ):
+            return CheckResult(
+                card_id="",
+                eval_id=record.eval_id,
+                check_id="dynamic_oracle",
+                kind=self.kind,
+                verdict=CheckVerdict.ERROR,
+                message=(f"Invalid tolerance {tolerance!r}; must be a finite non-negative number."),
+            )
+        eff_tolerance = float(tolerance)
+
         opts = dict(pack_options or {})
         raw_db_path = opts.get("db_path") or validated.db_path
         if not isinstance(raw_db_path, str) or not raw_db_path.strip():
@@ -241,7 +306,6 @@ class SqliteQueryOracleRunner:
                 message=f"SQLite database file does not exist: {db_path}",
             )
 
-        # Fail closed with MISSING_SWEEP_PARAM if any :param in oracle SQL is missing
         req_params = _extract_named_sql_params(validated.sql)
         bind_params: dict[str, Any] = {}
         for pname in req_params:
@@ -252,7 +316,6 @@ class SqliteQueryOracleRunner:
                 )
             bind_params[pname] = record.params[pname]
 
-        # Grade last successful SQL call by RE-EXECUTING its SQL (never trusting trace rows)
         last_ok = get_last_successful_sql_call(record, tool_name=validated.tool_name)
         if last_ok is None or last_ok.sql is None:
             return CheckResult(
@@ -264,12 +327,25 @@ class SqliteQueryOracleRunner:
                 message=f"No successful {validated.tool_name!r} call found to re-execute.",
             )
 
-        cand_env = execute_readonly_sql(
-            db_path,
-            last_ok.sql,
-            timeout_ms=validated.timeout_ms,
-            max_rows=validated.max_rows,
-        )
+        # Re-execute candidate SQL and oracle SQL inside one shared pinned read-only snapshot.
+        try:
+            with ReadOnlySnapshotSession(
+                db_path,
+                timeout_ms=validated.timeout_ms,
+                max_rows=validated.max_rows,
+            ) as snapshot:
+                cand_env = snapshot.execute(last_ok.sql)
+                oracle_env = snapshot.execute(validated.sql, params=bind_params)
+        except (FileNotFoundError, OSError, sqlite3.Error) as exc:
+            return CheckResult(
+                card_id="",
+                eval_id=record.eval_id,
+                check_id="dynamic_oracle",
+                kind=self.kind,
+                verdict=CheckVerdict.ERROR,
+                message=f"Failed to open shared read-only SQLite snapshot: {exc}",
+            )
+
         if cand_env["status"] != "ok":
             return CheckResult(
                 card_id="",
@@ -282,13 +358,6 @@ class SqliteQueryOracleRunner:
                 ),
             )
 
-        oracle_env = execute_readonly_sql(
-            db_path,
-            validated.sql,
-            params=bind_params,
-            timeout_ms=validated.timeout_ms,
-            max_rows=validated.max_rows,
-        )
         if oracle_env["status"] != "ok":
             return CheckResult(
                 card_id="",
@@ -338,7 +407,7 @@ class SqliteQueryOracleRunner:
             aligned_cand,
             oracle_rows,
             comparison=comparison,
-            tolerance=tolerance,
+            tolerance=eff_tolerance,
         )
         return CheckResult(
             card_id="",
