@@ -19,6 +19,7 @@ from guidevault.compiler import (
     atomic_write_text,
     build_compiled_artifacts,
     extract_fenced_blocks,
+    load_archived_inline_sweep_profiles,
     load_checks_spec,
     parse_review_note_invariants,
     parse_review_note_oracle,
@@ -63,6 +64,7 @@ from guidevault.vault import (
 
 _STRICT_CONFIG = ConfigDict(frozen=True, extra="forbid")
 _UNCHECKED_BOX_RE = re.compile(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?\[\s\]", re.MULTILINE)
+_BARE_UNCHECKED_BOX_RE = re.compile(r"^\[\s\]")
 _LIST_PREFIX_RE = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
 _CHECKED_BOX_PREFIX_RE = re.compile(r"^\[[xX]\]\s*")
 _MD_BOLD_STAR_RE = re.compile(r"\*\*(.+?)\*\*")
@@ -137,13 +139,14 @@ def _normalize_signoff_line(raw_line: str) -> str:
     text = raw_line.strip()
     while True:
         updated = _LIST_PREFIX_RE.sub("", text, count=1).strip()
+        updated = _strip_markdown_emphasis(updated)
         updated = _CHECKED_BOX_PREFIX_RE.sub("", updated, count=1).strip()
         if updated == text:
             break
         text = updated
     if text in {"-", "*", "+"}:
         return ""
-    return _strip_markdown_emphasis(text)
+    return text
 
 
 def _is_signoff_placeholder(text: str) -> bool:
@@ -170,6 +173,10 @@ def _validate_section5_sign_off(note: ReviewNote) -> None:
         normalized = _normalize_signoff_line(raw_line)
         if not normalized:
             continue
+        if _BARE_UNCHECKED_BOX_RE.match(normalized):
+            raise PromoteError(
+                f"{loc}: Section 5 (Human sign-off) still has unchecked checklist items ('[ ]')."
+            )
         if _EMPTY_REVIEWER_RE.match(normalized):
             raise PromoteError(
                 f"{loc}: Section 5 (Human sign-off) contains an empty Reviewer label."
@@ -476,12 +483,25 @@ def promote_review_note(
         and fm.sweep_profile is None
         and existing_checks.sweep_profile is None
     )
+    archived_inline_sweeps: tuple[SweepProfile, ...] = ()
+    if same_domain and existing_checks is not None and effective_sweep_name is not None:
+        archived_inline_sweeps = load_archived_inline_sweep_profiles(
+            root_resolved,
+            existing_checks.source_review_notes,
+            domain=fm.domain,
+        )
+    merged_inline_by_name: dict[str, SweepProfile] = {}
+    for prof in (*inline_sweeps, *archived_inline_sweeps):
+        merged_inline_by_name.setdefault(prof.name, prof)
+    effective_inline_profiles = (
+        tuple(merged_inline_by_name.values()) if effective_sweep_name is not None else inline_sweeps
+    )
     profile = resolve_sweep_profile(
         root_resolved,
         profile_name=effective_sweep_name,
         domain=fm.domain,
         registry=effective_registry,
-        inline_profiles=inline_sweeps,
+        inline_profiles=effective_inline_profiles,
         fallback_cases=(
             existing_checks.cases if (existing_checks is not None and can_fallback_inline) else ()
         ),

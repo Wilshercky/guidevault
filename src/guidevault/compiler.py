@@ -341,6 +341,44 @@ def _extract_inline_sweep_profiles(note: ReviewNote) -> tuple[SweepProfile, ...]
     return tuple(found)
 
 
+def load_archived_inline_sweep_profiles(
+    vault_root: Path | str,
+    source_review_notes: Sequence[str],
+    *,
+    domain: str,
+) -> tuple[SweepProfile, ...]:
+    """Load verified inline Sweep Profiles from same-domain archived Review Notes (newest-first)."""
+    root_resolved = Path(vault_root).resolve()
+    by_name: dict[str, SweepProfile] = {}
+
+    for rel_note in reversed(source_review_notes):
+        try:
+            target = validate_review_note_relpath_on_disk(
+                root_resolved,
+                rel_note,
+                field_name="source_review_note",
+                require_traces_html=False,
+            )
+        except PathFenceViolationError:
+            continue
+        if not target.is_file() or target.is_symlink():
+            continue
+        try:
+            archived_note = load_review_note_file(root_resolved, target)
+        except GuidevaultError:
+            continue
+        if archived_note.frontmatter.domain != domain:
+            continue
+        try:
+            profiles = _extract_inline_sweep_profiles(archived_note)
+        except CompileError:
+            continue
+        for prof in profiles:
+            by_name.setdefault(prof.name, prof)
+
+    return tuple(by_name.values())
+
+
 def resolve_sweep_profile(
     vault_root: Path | str,
     *,
@@ -1014,11 +1052,21 @@ def compile_card_evalset(
         inv for inv in existing.property_invariants if inv.id != AUTO_GUIDANCE_INVARIANT_ID
     )
     can_fallback_inline = existing.sweep_profile is None and card.domain == existing.domain
+    archived_inline_profiles = (
+        load_archived_inline_sweep_profiles(
+            root_resolved,
+            existing.source_review_notes,
+            domain=card.domain,
+        )
+        if existing.sweep_profile is not None
+        else ()
+    )
     profile = resolve_sweep_profile(
         root_resolved,
         profile_name=existing.sweep_profile,
         domain=card.domain,
         registry=effective_registry,
+        inline_profiles=archived_inline_profiles,
         fallback_cases=existing.cases if can_fallback_inline else (),
     )
 
@@ -1139,6 +1187,7 @@ __all__ = [
     "extract_oracle_placeholders",
     "extract_template_placeholders",
     "list_compiled_card_ids",
+    "load_archived_inline_sweep_profiles",
     "load_checks_spec",
     "load_sweep_profile_file",
     "parse_review_note_invariants",
