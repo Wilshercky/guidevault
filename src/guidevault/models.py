@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from datetime import datetime, timedelta
 from enum import IntEnum, StrEnum
@@ -599,7 +600,38 @@ class CaseRunRecord(BaseModel):
     tool_responses: tuple[dict[str, Any], ...] = ()
     final_response: str | None = None
     audit_events: tuple[dict[str, Any], ...] = ()
+    session_state_empty: bool | None = None
+    session_state_keys: tuple[str, ...] = ()
     session_state_mutated: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reconcile_session_state_fields(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        typed = dict(cast(dict[str, Any], data))
+        has_empty = "session_state_empty" in typed
+        has_mutated = "session_state_mutated" in typed
+        empty_val = typed.get("session_state_empty")
+        mutated_val = typed.get("session_state_mutated")
+        if has_empty and not has_mutated:
+            if empty_val is False:
+                typed["session_state_mutated"] = True
+        elif has_mutated and not has_empty and mutated_val is True:
+            typed["session_state_empty"] = False
+        return typed
+
+    @model_validator(mode="after")
+    def _validate_session_state_consistency(self) -> CaseRunRecord:
+        if self.session_state_keys and self.session_state_empty is not False:
+            raise ValueError(
+                "session_state_empty must be False when session_state_keys is non-empty."
+            )
+        if self.session_state_empty is True and self.session_state_mutated is True:
+            raise ValueError("session_state_empty=True contradicts session_state_mutated=True.")
+        if self.session_state_empty is False and self.session_state_mutated is False:
+            raise ValueError("session_state_empty=False contradicts session_state_mutated=False.")
+        return self
 
 
 class CheckResult(BaseModel):
@@ -800,6 +832,11 @@ class SweepSlice(BaseModel):
     slice_id: str
     params: dict[str, Any] = Field(default_factory=_empty_dict)
 
+    @field_validator("slice_id")
+    @classmethod
+    def _check_slice_id(cls, value: str) -> str:
+        return validate_safe_identifier(value, "slice_id")
+
 
 class SweepProfile(BaseModel):
     """Named collection of synthetic parameter slices for multi-slice evaluation."""
@@ -810,6 +847,166 @@ class SweepProfile(BaseModel):
     description: str = ""
     slices: tuple[SweepSlice, ...] = ()
 
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, value: str) -> str:
+        return _require_non_empty_str(value, "name")
+
+    @model_validator(mode="after")
+    def _check_unique_slices(self) -> SweepProfile:
+        seen: set[str] = set()
+        for item in self.slices:
+            if item.slice_id in seen:
+                raise ValueError(f"Duplicate slice_id {item.slice_id!r} in SweepProfile.")
+            seen.add(item.slice_id)
+        return self
+
+
+class PropertyInvariantSpec(BaseModel):
+    """Compiled Property Invariant entry in evalsets/<card_id>.checks.json."""
+
+    model_config = _STRICT_CONFIG
+
+    id: str
+    label: str
+    kind: str
+    params: dict[str, Any] = Field(default_factory=_empty_dict)
+
+    @field_validator("id")
+    @classmethod
+    def _check_id(cls, value: str) -> str:
+        return validate_safe_identifier(value, "invariant id")
+
+    @field_validator("label", "kind")
+    @classmethod
+    def _check_non_empty(cls, value: str, info: Any) -> str:
+        return _require_non_empty_str(value, str(info.field_name))
+
+
+class DynamicOracleSpec(BaseModel):
+    """Compiled Dynamic Oracle specification in evalsets/<card_id>.checks.json."""
+
+    model_config = _STRICT_CONFIG
+
+    kind: str
+    comparison: str = "exact_ordered"
+    tolerance: float = 1e-6
+    spec: dict[str, Any] = Field(default_factory=_empty_dict)
+
+    @field_validator("kind", "comparison")
+    @classmethod
+    def _check_non_empty(cls, value: str, info: Any) -> str:
+        return _require_non_empty_str(value, str(info.field_name))
+
+    @field_validator("tolerance")
+    @classmethod
+    def _check_tolerance(cls, value: float) -> float:
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(f"tolerance must be a finite float >= 0.0, got {value!r}")
+        return float(value)
+
+
+class CompiledEvalCaseSpec(BaseModel):
+    """Single compiled slice case in evalsets/<card_id>.checks.json."""
+
+    model_config = _STRICT_CONFIG
+
+    eval_id: str
+    slice_id: str
+    params: dict[str, Any] = Field(default_factory=_empty_dict)
+    user_prompt: str
+
+    @field_validator("eval_id", "slice_id")
+    @classmethod
+    def _check_ids(cls, value: str, info: Any) -> str:
+        return validate_safe_identifier(value, str(info.field_name))
+
+    @field_validator("user_prompt")
+    @classmethod
+    def _check_prompt(cls, value: str) -> str:
+        return _require_non_empty_str(value, "user_prompt")
+
+
+class ChecksSpec(BaseModel):
+    """Strict canonical spec emitted to evalsets/<card_id>.checks.json."""
+
+    model_config = _STRICT_CONFIG
+
+    schema_version: Literal["1.0"] = "1.0"
+    card_id: str
+    card_spec_hash: str
+    domain: str
+    eval_set_id: str
+    prompt_template: str
+    sweep_profile: str | None = None
+    source_review_notes: tuple[str, ...] = ()
+    property_invariants: tuple[PropertyInvariantSpec, ...] = ()
+    dynamic_oracle: DynamicOracleSpec | None = None
+    cases: tuple[CompiledEvalCaseSpec, ...] = ()
+
+    @field_validator("card_id", "eval_set_id")
+    @classmethod
+    def _check_safe_ids(cls, value: str, info: Any) -> str:
+        return validate_safe_identifier(value, str(info.field_name))
+
+    @field_validator("domain", "prompt_template")
+    @classmethod
+    def _check_non_empty(cls, value: str, info: Any) -> str:
+        return _require_non_empty_str(value, str(info.field_name))
+
+    @field_validator("card_spec_hash")
+    @classmethod
+    def _check_hash(cls, value: str) -> str:
+        if not _SHA256_HEX_RE.match(value):
+            raise ValueError(
+                f"card_spec_hash must be a 64-char lowercase hex SHA-256 digest: {value!r}"
+            )
+        return value
+
+    @field_validator("sweep_profile")
+    @classmethod
+    def _check_sweep(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _require_non_empty_str(value, "sweep_profile")
+
+    @model_validator(mode="after")
+    def _check_uniqueness_and_cases(self) -> ChecksSpec:
+        seen_inv: set[str] = set()
+        for inv in self.property_invariants:
+            if inv.id in seen_inv:
+                raise ValueError(f"Duplicate Property Invariant id {inv.id!r} in ChecksSpec.")
+            seen_inv.add(inv.id)
+        if not self.cases:
+            raise ValueError("ChecksSpec must contain at least one compiled evaluation case.")
+        seen_cases: set[str] = set()
+        for case in self.cases:
+            if case.eval_id in seen_cases:
+                raise ValueError(f"Duplicate eval_id {case.eval_id!r} in ChecksSpec.")
+            seen_cases.add(case.eval_id)
+        return self
+
+
+class EvalReport(BaseModel):
+    """Structured report emitted by guidevault eval."""
+
+    model_config = _STRICT_CONFIG
+
+    schema_version: Literal["1.0"] = "1.0"
+    run_id: str
+    card_ids: tuple[str, ...]
+    driver: Literal["traces", "app"]
+    exit_code: EvalExitCode
+    passed: int
+    failed: int
+    errored: int
+    results: tuple[CheckResult, ...] = ()
+
+    @field_validator("run_id")
+    @classmethod
+    def _check_run_id(cls, value: str) -> str:
+        return validate_safe_identifier(value, "run_id")
+
 
 __all__ = [
     "ApprovalAction",
@@ -817,7 +1014,11 @@ __all__ = [
     "CaseRunRecord",
     "CheckResult",
     "CheckVerdict",
+    "ChecksSpec",
+    "CompiledEvalCaseSpec",
+    "DynamicOracleSpec",
     "EvalExitCode",
+    "EvalReport",
     "GuidanceCard",
     "GuidanceCardFrontmatter",
     "GuidanceCardStatus",
@@ -826,6 +1027,7 @@ __all__ = [
     "IncidentRetroFrontmatter",
     "InjectedCardRef",
     "InvocationTrace",
+    "PropertyInvariantSpec",
     "ReviewNote",
     "ReviewNoteFrontmatter",
     "ReviewNoteSection",

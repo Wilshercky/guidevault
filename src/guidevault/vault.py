@@ -96,6 +96,11 @@ _UniqueKeySafeLoader.add_constructor(
 )
 
 
+def safe_load_unique_yaml(raw_text: str) -> Any:
+    """Parse YAML using SafeLoader while rejecting duplicate mapping keys."""
+    return yaml.load(raw_text, Loader=_UniqueKeySafeLoader)  # noqa: S506
+
+
 def compute_spec_hash(card: GuidanceCard) -> str:
     """Return canonical SHA-256 spec_hash for a Guidance Card."""
     return card.spec_hash
@@ -548,6 +553,7 @@ __all__ = [
     "load_world_facts",
     "normalize_markdown_body",
     "parse_markdown_frontmatter",
+    "safe_load_unique_yaml",
     "scan_path_fence",
     "verify_active_cards",
 ]

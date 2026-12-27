@@ -139,20 +139,23 @@ def test_registry_discovers_text2sql_and_fails_closed(monkeypatch: pytest.Monkey
     assert "broken_pack" in broken_registry.load_errors()
 
 
-def test_cli_version_and_milestone_stubs(capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_version_and_m3_subcommands_fail_closed_without_args(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     assert cli_main(["--version"]) == 0
     captured = capsys.readouterr()
     assert captured.out.strip() == "guidevault 0.1.0"
 
-    for subcommand, expected_issue in (
-        ("compile", "#3"),
-        ("promote", "#3"),
-        ("eval", "#3"),
-    ):
-        exit_code = cli_main([subcommand])
-        err_out = capsys.readouterr().err
-        assert exit_code == int(EvalExitCode.ERROR)
-        assert expected_issue in err_out
+    assert cli_main(["compile"]) == int(EvalExitCode.ERROR)
+    assert "compile" in capsys.readouterr().err
+
+    assert cli_main(["eval"]) == int(EvalExitCode.ERROR)
+    assert "eval" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(["promote"])
+    assert exc_info.value.code == 2
+    capsys.readouterr()
 
 
 def test_glossary_and_adrs_present() -> None:

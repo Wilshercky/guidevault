@@ -8,6 +8,7 @@ from importlib.metadata import EntryPoint, entry_points
 from typing import Any, ClassVar, Protocol
 
 from guidevault.errors import GuidevaultError, MissingDomainPackError, UnknownCheckKindError
+from guidevault.invariants import CORE_INVARIANT_CHECKERS, get_core_invariant_checker
 from guidevault.models import CaseRunRecord, CheckResult, SweepProfile
 
 
@@ -118,6 +119,17 @@ class DomainPackRegistry:
             except MissingDomainPackError:
                 continue
 
+    def _find_pack_for_domain(self, domain: str) -> DomainPack | None:
+        """Locate an already-registered pack by name or domain, or load matching entry point."""
+        if domain in self._packs:
+            return self._packs[domain]
+        for pack in self._packs.values():
+            if pack.domain == domain:
+                return pack
+        if domain in self._entry_points:
+            return self.get_pack(domain)
+        return None
+
     def get_invariant_checker(
         self,
         kind: str,
@@ -125,6 +137,11 @@ class DomainPackRegistry:
         pack_name: str | None = None,
     ) -> InvariantChecker:
         """Resolve an InvariantChecker by kind or fail closed."""
+        if pack_name is None and kind.startswith("core."):
+            return get_core_invariant_checker(kind)
+        if pack_name == "core":
+            return get_core_invariant_checker(kind)
+
         if pack_name is not None:
             pack = self.get_pack(pack_name)
             checker = pack.invariant_checkers.get(kind)
@@ -146,6 +163,33 @@ class DomainPackRegistry:
                 return checker
 
         raise UnknownCheckKindError(f"Unknown Property Invariant kind {kind!r}.")
+
+    def resolve_invariant_checker(
+        self,
+        kind: str,
+        *,
+        domain: str | None = None,
+    ) -> InvariantChecker:
+        """Resolve an invariant checker with domain-aware fail-closed error codes."""
+        if kind.startswith("core."):
+            return get_core_invariant_checker(kind)
+
+        if domain is not None:
+            owning_pack = self._find_pack_for_domain(domain)
+            if owning_pack is not None:
+                checker = owning_pack.invariant_checkers.get(kind)
+                if checker is not None:
+                    return checker
+
+        kind_prefix = kind.split(".", maxsplit=1)[0]
+        if kind_prefix and kind_prefix != domain:
+            prefix_pack = self._find_pack_for_domain(kind_prefix)
+            if prefix_pack is not None:
+                checker = prefix_pack.invariant_checkers.get(kind)
+                if checker is not None:
+                    return checker
+
+        return self.get_invariant_checker(kind)
 
     def get_oracle_runner(
         self,
@@ -176,6 +220,48 @@ class DomainPackRegistry:
 
         raise UnknownCheckKindError(f"Unknown Dynamic Oracle kind {kind!r}.")
 
+    def resolve_oracle_runner(
+        self,
+        kind: str,
+        *,
+        domain: str | None = None,
+    ) -> DynamicOracleRunner:
+        """Resolve a Dynamic Oracle runner by owning Domain Pack, failing closed."""
+        owning_pack: DomainPack | None = None
+        if domain is not None:
+            owning_pack = self._find_pack_for_domain(domain)
+            if owning_pack is not None:
+                runner = owning_pack.oracle_runners.get(kind)
+                if runner is not None:
+                    return runner
+                raise UnknownCheckKindError(
+                    f"Unknown Dynamic Oracle kind {kind!r} in domain pack {owning_pack.name!r}."
+                )
+
+        kind_prefix = kind.split(".", maxsplit=1)[0]
+        if kind_prefix and kind_prefix != domain:
+            prefix_pack = self._find_pack_for_domain(kind_prefix)
+            if prefix_pack is not None:
+                runner = prefix_pack.oracle_runners.get(kind)
+                if runner is not None:
+                    return runner
+                raise UnknownCheckKindError(
+                    f"Unknown Dynamic Oracle kind {kind!r} in domain pack {prefix_pack.name!r}."
+                )
+
+        self._load_all_available()
+        for pack in self._packs.values():
+            runner = pack.oracle_runners.get(kind)
+            if runner is not None:
+                return runner
+
+        if domain is not None and domain != "core":
+            raise MissingDomainPackError(
+                f"No Domain Pack is installed or registered for domain {domain!r} "
+                f"(required to validate Dynamic Oracle {kind!r})."
+            )
+        raise UnknownCheckKindError(f"Unknown Dynamic Oracle kind {kind!r}.")
+
     def get_sweep_profile(
         self,
         name: str,
@@ -204,6 +290,10 @@ class DomainPackRegistry:
                 return profile
 
         raise GuidevaultError(f"Unknown Sweep Profile {name!r}.")
+
+    def list_core_invariant_kinds(self) -> tuple[str, ...]:
+        """Return sorted names of all built-in core.* Property Invariants."""
+        return tuple(sorted(CORE_INVARIANT_CHECKERS.keys()))
 
 
 __all__ = [
