@@ -134,7 +134,10 @@ def test_r2_f1_duplicate_tool_call_ids_fail_result_and_oracle_and_cli_jsonl(
 # --- F5: Reject finer-than-join-key child grouping in sql.no_flat_join_agg ---
 
 
-def test_r2_f5_no_flat_join_agg_rejects_finer_child_grouping_and_distinct() -> None:
+def test_r2_f5_no_flat_join_agg_rejects_finer_child_grouping_and_distinct(
+    tmp_path: Path,
+) -> None:
+    db_path = build_acme_commerce_db(tmp_path / "acme.sqlite", seed=42)
     pack = get_domain_pack()
     checker = pack.invariant_checkers["sql.no_flat_join_agg"]
     params = {
@@ -143,64 +146,179 @@ def test_r2_f5_no_flat_join_agg_rejects_finer_child_grouping_and_distinct() -> N
         "protected_columns": ["gross_amount", "discount_amount", "refund_amount"],
     }
 
+    # Verify seed-42 baseline cardinalities on real acme_commerce.sqlite:
+    # 546 order_items rows across 202 distinct orders
+    total_items_env = execute_readonly_sql(db_path, "SELECT COUNT(*) FROM order_items")
+    distinct_orders_env = execute_readonly_sql(
+        db_path, "SELECT COUNT(DISTINCT order_id) FROM order_items"
+    )
+    assert total_items_env["rows"] == [[546]]
+    assert distinct_orders_env["rows"] == [[202]]
+
     # Finer-than-join-key grouping (subquery & CTE) and finer DISTINCT MUST FAIL
-    failing_queries = [
+    # (executed against real seed-42 acme_commerce.sqlite)
+    failing_queries: list[tuple[str, str, int]] = [
         (
+            "SELECT order_id, product_id, SUM(qty) AS q "
+            "FROM order_items GROUP BY order_id, product_id",
             "SELECT SUM(o.gross_amount) FROM orders o "
             "JOIN (SELECT order_id, product_id, SUM(qty) AS q "
-            "FROM order_items GROUP BY order_id, product_id) i USING(order_id)"
+            "FROM order_items GROUP BY order_id, product_id) i USING(order_id)",
+            546,
         ),
         (
+            "SELECT order_id, product_id, SUM(qty) AS q "
+            "FROM order_items GROUP BY order_id, product_id",
             "WITH i AS (SELECT order_id, product_id, SUM(qty) AS q "
             "FROM order_items GROUP BY order_id, product_id) "
-            "SELECT SUM(o.gross_amount) FROM orders o JOIN i ON o.order_id = i.order_id"
+            "SELECT SUM(o.gross_amount) FROM orders o JOIN i ON o.order_id = i.order_id",
+            546,
         ),
         (
+            "SELECT DISTINCT order_id, product_id FROM order_items",
             "SELECT SUM(o.gross_amount) FROM orders o "
-            "JOIN (SELECT DISTINCT order_id, product_id FROM order_items) i USING(order_id)"
+            "JOIN (SELECT DISTINCT order_id, product_id FROM order_items) i USING(order_id)",
+            546,
         ),
         (
+            "SELECT DISTINCT order_id, product_id FROM order_items",
             "WITH i AS (SELECT DISTINCT order_id, product_id FROM order_items) "
-            "SELECT SUM(o.gross_amount) FROM orders o JOIN i ON o.order_id = i.order_id"
+            "SELECT SUM(o.gross_amount) FROM orders o JOIN i ON o.order_id = i.order_id",
+            546,
         ),
-    ]
-    for bad_sql in failing_queries:
-        res = checker.evaluate(_sql_record(bad_sql), params)
-        assert res.verdict is CheckVerdict.FAIL, f"Expected FAIL for: {bad_sql}"
-
-    # Safe 1-row-per-join-key child forms MUST PASS:
-    # GROUP BY order_id, aliased GROUP BY oid, DISTINCT order_id, scalar agg, LIMIT 1
-    passing_queries = [
+        # F5.1: SQLite built-in rowid aliases (oid, rowid, _rowid_) resolve to rowid BEFORE
+        # SELECT output alias -> 546 rows instead of 202 -> MUST FAIL!
         (
-            "SELECT SUM(o.gross_amount) FROM orders o "
-            "JOIN (SELECT order_id, SUM(qty) AS q FROM order_items GROUP BY order_id) i "
-            "USING(order_id)"
-        ),
-        (
-            "WITH i AS (SELECT order_id, SUM(qty) AS q FROM order_items GROUP BY order_id) "
-            "SELECT SUM(o.gross_amount) FROM orders o JOIN i ON o.order_id = i.order_id"
-        ),
-        (
+            "SELECT order_id AS oid, SUM(qty) AS q FROM order_items GROUP BY oid",
             "SELECT SUM(o.gross_amount) FROM orders o "
             "JOIN (SELECT order_id AS oid, SUM(qty) AS q FROM order_items GROUP BY oid) i "
-            "ON o.order_id = i.oid"
+            "ON o.order_id = i.oid",
+            546,
         ),
         (
+            "SELECT order_id AS rowid, SUM(qty) AS q FROM order_items GROUP BY rowid",
             "SELECT SUM(o.gross_amount) FROM orders o "
-            "JOIN (SELECT DISTINCT order_id FROM order_items) i USING(order_id)"
+            "JOIN (SELECT order_id AS rowid, SUM(qty) AS q FROM order_items GROUP BY rowid) i "
+            "ON o.order_id = i.rowid",
+            546,
         ),
         (
+            "SELECT order_id AS _rowid_, SUM(qty) AS q FROM order_items GROUP BY _rowid_",
             "SELECT SUM(o.gross_amount) FROM orders o "
-            "CROSS JOIN (SELECT SUM(qty) AS total_q FROM order_items) i"
+            "JOIN (SELECT order_id AS _rowid_, SUM(qty) AS q FROM order_items GROUP BY _rowid_) i "
+            "ON o.order_id = i._rowid_",
+            546,
+        ),
+        # F5.2: Windowed aggregate (subquery & CTE, USING & ON) does NOT collapse (546 rows)
+        (
+            "SELECT order_id, SUM(qty) OVER (PARTITION BY order_id) AS units FROM order_items",
+            "SELECT SUM(o.gross_amount) FROM orders o "
+            "JOIN (SELECT order_id, SUM(qty) OVER (PARTITION BY order_id) AS units "
+            "FROM order_items) i USING(order_id)",
+            546,
         ),
         (
+            "SELECT order_id, SUM(qty) OVER (PARTITION BY order_id) AS units FROM order_items",
             "SELECT SUM(o.gross_amount) FROM orders o "
-            "JOIN (SELECT order_id, qty FROM order_items LIMIT 1) i USING(order_id)"
+            "JOIN (SELECT order_id, SUM(qty) OVER (PARTITION BY order_id) AS units "
+            "FROM order_items) i ON o.order_id = i.order_id",
+            546,
+        ),
+        (
+            "SELECT order_id, SUM(qty) OVER (PARTITION BY order_id) AS units FROM order_items",
+            "WITH i AS (SELECT order_id, SUM(qty) OVER (PARTITION BY order_id) AS units "
+            "FROM order_items) "
+            "SELECT SUM(o.gross_amount) FROM orders o JOIN i USING(order_id)",
+            546,
+        ),
+        (
+            "SELECT order_id, SUM(qty) OVER (PARTITION BY order_id) AS units FROM order_items",
+            "WITH i AS (SELECT order_id, SUM(qty) OVER (PARTITION BY order_id) AS units "
+            "FROM order_items) "
+            "SELECT SUM(o.gross_amount) FROM orders o JOIN i ON o.order_id = i.order_id",
+            546,
+        ),
+        # F5.2: Scalar aggregate inside inner subquery does NOT collapse outer child (546 rows)
+        (
+            "SELECT order_id, (SELECT SUM(qty) FROM order_items) AS total FROM order_items",
+            "SELECT SUM(o.gross_amount) FROM orders o "
+            "JOIN (SELECT order_id, (SELECT SUM(qty) FROM order_items) AS total "
+            "FROM order_items) i USING(order_id)",
+            546,
         ),
     ]
-    for good_sql in passing_queries:
-        res = checker.evaluate(_sql_record(good_sql), params)
-        assert res.verdict is CheckVerdict.PASS, f"Expected PASS for: {good_sql} ({res.message})"
+    for child_sql, full_sql, expected_child_rows in failing_queries:
+        child_env = execute_readonly_sql(db_path, child_sql)
+        assert child_env["status"] == "ok"
+        assert child_env["row_count"] == expected_child_rows, (
+            f"Expected {expected_child_rows} child rows for: {child_sql}"
+        )
+        full_env = execute_readonly_sql(db_path, full_sql)
+        assert full_env["status"] == "ok"
+        res = checker.evaluate(_sql_record(full_sql, full_env), params)
+        assert res.verdict is CheckVerdict.FAIL, f"Expected FAIL for: {full_sql}"
+
+    # Safe <= 1-row-per-join-key child forms MUST PASS (verified with real SQLite execution):
+    passing_queries: list[tuple[str, str, int]] = [
+        (
+            "SELECT order_id, SUM(qty) AS q FROM order_items GROUP BY order_id",
+            "SELECT SUM(o.gross_amount) FROM orders o "
+            "JOIN (SELECT order_id, SUM(qty) AS q FROM order_items GROUP BY order_id) i "
+            "USING(order_id)",
+            202,
+        ),
+        (
+            "SELECT order_id, SUM(qty) AS q FROM order_items GROUP BY order_id",
+            "WITH i AS (SELECT order_id, SUM(qty) AS q FROM order_items GROUP BY order_id) "
+            "SELECT SUM(o.gross_amount) FROM orders o JOIN i ON o.order_id = i.order_id",
+            202,
+        ),
+        # F5.1 control 1: non-colliding alias order_key (202 rows -> PASS)
+        (
+            "SELECT order_id AS order_key, SUM(qty) AS q FROM order_items GROUP BY order_key",
+            "SELECT SUM(o.gross_amount) FROM orders o "
+            "JOIN (SELECT order_id AS order_key, SUM(qty) AS q "
+            "FROM order_items GROUP BY order_key) i ON o.order_id = i.order_key",
+            202,
+        ),
+        # F5.1 control 2: output alias oid with explicit input-column GROUP BY order_id (202 rows)
+        (
+            "SELECT order_id AS oid, SUM(qty) AS q FROM order_items GROUP BY order_id",
+            "SELECT SUM(o.gross_amount) FROM orders o "
+            "JOIN (SELECT order_id AS oid, SUM(qty) AS q FROM order_items GROUP BY order_id) i "
+            "ON o.order_id = i.oid",
+            202,
+        ),
+        (
+            "SELECT DISTINCT order_id FROM order_items",
+            "SELECT SUM(o.gross_amount) FROM orders o "
+            "JOIN (SELECT DISTINCT order_id FROM order_items) i USING(order_id)",
+            202,
+        ),
+        # F5.2 control: plain scalar aggregate collapses to 1 row -> PASS
+        (
+            "SELECT SUM(qty) AS total_units FROM order_items",
+            "SELECT SUM(o.gross_amount) FROM orders o "
+            "CROSS JOIN (SELECT SUM(qty) AS total_units FROM order_items) i",
+            1,
+        ),
+        (
+            "SELECT order_id, qty FROM order_items LIMIT 1",
+            "SELECT SUM(o.gross_amount) FROM orders o "
+            "JOIN (SELECT order_id, qty FROM order_items LIMIT 1) i USING(order_id)",
+            1,
+        ),
+    ]
+    for child_sql, full_sql, expected_child_rows in passing_queries:
+        child_env = execute_readonly_sql(db_path, child_sql)
+        assert child_env["status"] == "ok"
+        assert child_env["row_count"] == expected_child_rows, (
+            f"Expected {expected_child_rows} child rows for: {child_sql}"
+        )
+        full_env = execute_readonly_sql(db_path, full_sql)
+        assert full_env["status"] == "ok"
+        res = checker.evaluate(_sql_record(full_sql, full_env), params)
+        assert res.verdict is CheckVerdict.PASS, f"Expected PASS for: {full_sql} ({res.message})"
 
 
 # --- F6: Iterative zero-recursion bipartite matching at 1,000 rows & optimality ---

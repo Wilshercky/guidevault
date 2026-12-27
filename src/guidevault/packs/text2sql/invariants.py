@@ -1396,6 +1396,9 @@ class SqlHasOrderAndLimitChecker:
         )
 
 
+_SQLITE_ROWID_ALIASES: frozenset[str] = frozenset({"oid", "rowid", "_rowid_"})
+
+
 def _iter_aggs_in_select_scope(select: exp.Select) -> list[exp.AggFunc]:
     """Return aggregate functions belonging directly to this SELECT (not nested subqueries)."""
     aggs: list[exp.AggFunc] = []
@@ -1410,6 +1413,19 @@ def _iter_aggs_in_select_scope(select: exp.Select) -> list[exp.AggFunc]:
 
     _walk(select)
     return aggs
+
+
+def _expr_contains_direct_scalar_agg(expr: exp.Expr) -> bool:
+    """Return True if expr contains an aggregate directly in this SELECT scope.
+
+    Excludes aggregates nested inside window functions (``OVER (...)``) or inner
+    subqueries/CTEs, since neither collapses the outer ``SELECT`` to a single row.
+    """
+    if isinstance(expr, (exp.Select, exp.Subquery, exp.CTE, exp.Window)):
+        return False
+    if isinstance(expr, exp.AggFunc):
+        return True
+    return any(_expr_contains_direct_scalar_agg(child) for child in expr.iter_expressions())
 
 
 def _has_limit_at_most_one(node: exp.Expr) -> bool:
@@ -1466,10 +1482,18 @@ def _resolve_group_expr_output_names(
     resolved: set[str] = set()
     g_sql = unwrapped.sql("sqlite").lower()
     g_col_name = unwrapped.name.lower() if isinstance(unwrapped, exp.Column) else None
+    # In SQLite, unqualified oid / rowid / _rowid_ resolve to the input table's rowid
+    # BEFORE any SELECT output alias; qualified columns never refer to SELECT aliases.
+    allow_alias_match = (
+        isinstance(unwrapped, exp.Column)
+        and g_col_name is not None
+        and not unwrapped.table
+        and g_col_name not in _SQLITE_ROWID_ALIASES
+    )
 
     for proj, out_names in zip(select.expressions, proj_outputs, strict=True):
         body = proj.this if isinstance(proj, exp.Alias) else proj
-        if g_col_name is not None and g_col_name in out_names:
+        if allow_alias_match and g_col_name is not None and g_col_name in out_names:
             resolved.update(out_names)
         if isinstance(body, exp.Column) and g_col_name is not None:
             if body.name.lower() == g_col_name:
@@ -1508,12 +1532,8 @@ def _query_at_most_one_row_per_key(
     if isinstance(node, exp.Select):
         group_clause = node.args.get("group")
         if group_clause is None:
-            # Scalar aggregate without GROUP BY collapses entire input into <= 1 row.
-            select_aggs = _iter_aggs_in_select_scope(node)
-            if select_aggs and any(
-                any(agg is proj or any(agg is desc for desc in proj.walk()) for agg in select_aggs)
-                for proj in node.expressions
-            ):
+            # Direct non-window scalar aggregate without GROUP BY collapses input into <= 1 row.
+            if any(_expr_contains_direct_scalar_agg(proj) for proj in node.expressions):
                 return True
 
             # SELECT DISTINCT without GROUP BY: safe iff every projected column is in join_keys.
