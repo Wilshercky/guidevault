@@ -359,6 +359,7 @@ class GuidevaultAdkPlugin(BasePlugin):
             )
             prompt = self._user_prompts.get(invocation_id, "")
             state_empty = self._session_state_empty.get(invocation_id)
+            state_keys = self._session_state_keys.get(invocation_id, ())
 
         tool_calls = tuple(copy.deepcopy(call) for ev in events for call in ev.tool_calls)
         tool_responses = tuple(copy.deepcopy(resp) for ev in events for resp in ev.tool_responses)
@@ -375,6 +376,8 @@ class GuidevaultAdkPlugin(BasePlugin):
             tool_calls=tool_calls,
             tool_responses=tool_responses,
             final_response=final_response,
+            session_state_empty=state_empty,
+            session_state_keys=state_keys,
             session_state_mutated=state_empty is False,
         )
 

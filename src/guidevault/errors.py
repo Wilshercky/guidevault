@@ -81,11 +81,32 @@ class TraceReviewOutputExistsError(GuidevaultError):
     code: ClassVar[str] = "TRACE_REVIEW_OUTPUT_EXISTS"
 
 
+class CompileError(GuidevaultError):
+    """Raised when Review Note or evalset compilation fails closed."""
+
+    code: ClassVar[str] = "COMPILE_ERROR"
+
+
+class PromoteError(GuidevaultError):
+    """Raised when human-gated Review Note promotion fails pre-flight validation."""
+
+    code: ClassVar[str] = "PROMOTE_ERROR"
+
+
+class EvalRuntimeError(GuidevaultError):
+    """Raised when evaluation execution, driver loading, or reporting fails closed."""
+
+    code: ClassVar[str] = "EVAL_RUNTIME_ERROR"
+
+
 __all__ = [
+    "CompileError",
+    "EvalRuntimeError",
     "GuidevaultError",
     "MissingDomainPackError",
     "MissingSweepParamError",
     "PathFenceViolationError",
+    "PromoteError",
     "ReviewNoteFormatError",
     "ReviewNoteValidationError",
     "StaleEvalSpecError",

@@ -83,7 +83,15 @@ def _construct_unique_mapping(
     construct_object: Any = cast(Any, loader).construct_object
     mapping: dict[Any, Any] = {}
     for key_node, value_node in node.value:
+        if not isinstance(key_node, yaml.ScalarNode):
+            raise ValueError(
+                f"YAML mapping keys must be scalar values, got {type(key_node).__name__}."
+            )
         key: Any = construct_object(key_node, deep=deep)
+        try:
+            hash(key)
+        except TypeError as exc:
+            raise ValueError(f"Unhashable YAML mapping key: {key!r}") from exc
         if key in mapping:
             raise ValueError(f"Duplicate YAML frontmatter key: {key!r}")
         mapping[key] = construct_object(value_node, deep=deep)
@@ -94,6 +102,11 @@ _UniqueKeySafeLoader.add_constructor(
     BaseResolver.DEFAULT_MAPPING_TAG,
     _construct_unique_mapping,
 )
+
+
+def safe_load_unique_yaml(raw_text: str) -> Any:
+    """Parse YAML using SafeLoader while rejecting duplicate mapping keys."""
+    return yaml.load(raw_text, Loader=_UniqueKeySafeLoader)  # noqa: S506
 
 
 def compute_spec_hash(card: GuidanceCard) -> str:
@@ -548,6 +561,7 @@ __all__ = [
     "load_world_facts",
     "normalize_markdown_body",
     "parse_markdown_frontmatter",
+    "safe_load_unique_yaml",
     "scan_path_fence",
     "verify_active_cards",
 ]

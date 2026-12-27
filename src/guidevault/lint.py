@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from collections.abc import Sequence
@@ -12,18 +13,32 @@ from typing import Any, cast
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from guidevault.errors import GuidevaultError, TamperOrUnapprovedError
+from guidevault.compiler import (
+    extract_fenced_blocks,
+    parse_review_note_invariants,
+    parse_review_note_oracle,
+)
+from guidevault.errors import (
+    CompileError,
+    GuidevaultError,
+    MissingDomainPackError,
+    TamperOrUnapprovedError,
+    UnknownCheckKindError,
+)
 from guidevault.models import (
     ApprovalAction,
+    ChecksSpec,
     GuidanceCard,
     GuidanceCardFrontmatter,
     GuidanceCardStatus,
     IncidentRetroFrontmatter,
     ReviewNote,
     ReviewNoteFrontmatter,
+    SweepProfile,
     WorldFactFrontmatter,
     is_sweep_profile_yaml_mapping,
 )
+from guidevault.registry import DomainPackRegistry
 from guidevault.review_note import (
     find_missing_review_note_file_refs,
     parse_review_note_sections,
@@ -33,6 +48,7 @@ from guidevault.vault import (
     latest_approvals,
     load_approvals,
     parse_markdown_frontmatter,
+    safe_load_unique_yaml,
     scan_path_fence,
 )
 
@@ -259,7 +275,10 @@ _NON_ENTITY_ACRONYMS: frozenset[str] = frozenset(
         "YAML",
     }
 )
-_YAML_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})[ \t]*(ya?ml)?[ \t]*$", re.IGNORECASE)
+_YAML_FENCE_OPEN_RE = re.compile(
+    r"^[ \t]{0,3}(`{3,}|~{3,})[ \t]*(ya?ml)(?:[ \t]+([A-Za-z0-9_-]+))?[ \t]*$",
+    re.IGNORECASE,
+)
 
 
 class LintSeverity(StrEnum):
@@ -795,6 +814,7 @@ def lint_vault(
     *,
     extra_denylist: Sequence[str] = (),
     ignore_pending_approval_for: str | None = None,
+    registry: DomainPackRegistry | None = None,
 ) -> LintReport:
     """Run all 5 fail-closed lint guards over a Guidance Vault."""
     root = Path(vault_root)
@@ -831,14 +851,185 @@ def lint_vault(
     seen_ids: dict[str, str] = {}
     parsed_cards: list[GuidanceCard] = []
     parsed_review_notes: list[ReviewNote] = []
+    parsed_checks: list[tuple[str, ChecksSpec]] = []
     warnings: list[LintViolation] = []
 
     for file_path in safe_files:
         rel = file_path.relative_to(root_resolved).as_posix()
         parts = Path(rel).parts
-        if not parts or file_path.suffix.lower() != ".md":
+        if not parts:
             continue
         folder = parts[0]
+
+        # Validate world/sweeps/*.yaml files strictly
+        if (
+            folder == "world"
+            and len(parts) == 3
+            and parts[1] == "sweeps"
+            and file_path.suffix.lower() == ".yaml"
+        ):
+            if file_path.is_symlink():
+                violations.append(
+                    LintViolation(
+                        guard="path_fence",
+                        path=rel,
+                        message="Sweep Profile file in world/sweeps/ must not be a symlink.",
+                    )
+                )
+                continue
+            try:
+                raw_sweep: Any = safe_load_unique_yaml(file_path.read_text(encoding="utf-8"))
+                candidate_sw: Any
+                if isinstance(raw_sweep, dict) and "sweep_profile" in raw_sweep:
+                    typed_sw = cast(dict[Any, Any], raw_sweep)
+                    if set(typed_sw.keys()) != {"sweep_profile"}:
+                        raise ValueError("Unexpected keys alongside 'sweep_profile'.")
+                    candidate_sw = typed_sw["sweep_profile"]
+                else:
+                    candidate_sw = cast(Any, raw_sweep)
+                sw_profile = SweepProfile.model_validate(candidate_sw)
+                if sw_profile.name != file_path.stem:
+                    raise ValueError(
+                        f"Sweep Profile name {sw_profile.name!r} != filename {file_path.stem!r}."
+                    )
+                if not sw_profile.slices:
+                    raise ValueError("Sweep Profile must contain at least one slice.")
+            except (yaml.YAMLError, ValidationError, ValueError) as exc:
+                violations.append(
+                    LintViolation(
+                        guard="schema_and_ids",
+                        path=rel,
+                        message=f"Invalid Sweep Profile YAML: {exc}",
+                    )
+                )
+            continue
+
+        # Validate evalsets/*.checks.json files strictly
+        if folder == "evalsets" and file_path.name.endswith(".checks.json"):
+            if file_path.is_symlink():
+                violations.append(
+                    LintViolation(
+                        guard="path_fence",
+                        path=rel,
+                        message="Compiled checks.json in evalsets/ must not be a symlink.",
+                    )
+                )
+                continue
+            expected_card_id = file_path.name[: -len(".checks.json")]
+            try:
+                raw_checks: Any = json.loads(file_path.read_text(encoding="utf-8"))
+                checks_spec = ChecksSpec.model_validate(raw_checks)
+                if checks_spec.card_id != expected_card_id:
+                    raise ValueError(
+                        f"card_id {checks_spec.card_id!r} != filename {expected_card_id!r}."
+                    )
+            except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+                violations.append(
+                    LintViolation(
+                        guard="schema_and_ids",
+                        path=rel,
+                        message=f"Invalid checks.json schema: {exc}",
+                    )
+                )
+                continue
+            paired_evalset = root_resolved / "evalsets" / f"{expected_card_id}.evalset.json"
+            if not paired_evalset.is_file() or paired_evalset.is_symlink():
+                violations.append(
+                    LintViolation(
+                        guard="schema_and_ids",
+                        path=rel,
+                        message=(
+                            f"Missing paired evalsets/{expected_card_id}.evalset.json for {rel}."
+                        ),
+                    )
+                )
+            else:
+                try:
+                    raw_evalset: Any = json.loads(paired_evalset.read_text(encoding="utf-8"))
+                    if not isinstance(raw_evalset, dict):
+                        raise ValueError("evalset.json must be a JSON object.")
+                    typed_evalset = cast(dict[Any, Any], raw_evalset)
+                    if typed_evalset.get("eval_set_id") != checks_spec.eval_set_id:
+                        raise ValueError("eval_set_id mismatch with checks.json.")
+                    raw_cases = typed_evalset.get("eval_cases")
+                    if not isinstance(raw_cases, list):
+                        raise ValueError("evalset.json 'eval_cases' must be a list.")
+                    eval_cases_list = cast(list[Any], raw_cases)
+                    if len(eval_cases_list) != len(checks_spec.cases):
+                        raise ValueError(
+                            f"eval_cases count ({len(eval_cases_list)}) differs from "
+                            f"checks.json cases ({len(checks_spec.cases)})."
+                        )
+                    for ec_item, chk_case in zip(
+                        eval_cases_list,
+                        checks_spec.cases,
+                        strict=True,
+                    ):
+                        if not isinstance(ec_item, dict):
+                            raise ValueError("eval_cases entries must be JSON objects.")
+                        ec_dict = cast(dict[Any, Any], ec_item)
+                        if ec_dict.get("eval_id") != chk_case.eval_id:
+                            raise ValueError(
+                                f"eval_id mismatch: evalset has {ec_dict.get('eval_id')!r}, "
+                                f"checks.json has {chk_case.eval_id!r}."
+                            )
+                        conv = ec_dict.get("conversation")
+                        if not isinstance(conv, list):
+                            raise ValueError(
+                                f"eval_case {chk_case.eval_id!r} must contain exactly one "
+                                "conversation turn."
+                            )
+                        conv_list = cast(list[Any], conv)
+                        if len(conv_list) != 1 or not isinstance(conv_list[0], dict):
+                            raise ValueError(
+                                f"eval_case {chk_case.eval_id!r} must contain exactly one "
+                                "conversation turn."
+                            )
+                        conv0 = cast(dict[Any, Any], conv_list[0])
+                        uc = conv0.get("user_content")
+                        if not isinstance(uc, dict):
+                            raise ValueError(
+                                f"eval_case {chk_case.eval_id!r} missing user_content."
+                            )
+                        uc_dict = cast(dict[Any, Any], uc)
+                        if uc_dict.get("role") != "user":
+                            raise ValueError(
+                                f"eval_case {chk_case.eval_id!r} user_content.role must be 'user'."
+                            )
+                        uc_parts = uc_dict.get("parts")
+                        if not isinstance(uc_parts, list):
+                            raise ValueError(
+                                f"eval_case {chk_case.eval_id!r} user_content.parts must contain "
+                                "exactly one text part."
+                            )
+                        uc_parts_list = cast(list[Any], uc_parts)
+                        if len(uc_parts_list) != 1 or not isinstance(uc_parts_list[0], dict):
+                            raise ValueError(
+                                f"eval_case {chk_case.eval_id!r} user_content.parts must contain "
+                                "exactly one text part."
+                            )
+                        uc_part0 = cast(dict[Any, Any], uc_parts_list[0])
+                        if (
+                            set(uc_part0.keys()) != {"text"}
+                            or uc_part0.get("text") != chk_case.user_prompt
+                        ):
+                            raise ValueError(
+                                f"Expanded user prompt drift for eval_id {chk_case.eval_id!r} "
+                                "between evalset.json and checks.json."
+                            )
+                except (json.JSONDecodeError, ValueError) as exc:
+                    violations.append(
+                        LintViolation(
+                            guard="schema_and_ids",
+                            path=f"evalsets/{expected_card_id}.evalset.json",
+                            message=f"Invalid paired evalset.json: {exc}",
+                        )
+                    )
+            parsed_checks.append((rel, checks_spec))
+            continue
+
+        if file_path.suffix.lower() != ".md":
+            continue
         if folder not in {"guidance", "world", "retros", "inbox"}:
             continue
 
@@ -988,6 +1179,28 @@ def lint_vault(
                         ),
                     )
                 )
+
+            # N3: Validate explicitly tagged `yaml invariants` / `yaml oracle` blocks if present
+            structured_diags = _lint_explicit_structured_blocks(note, registry=registry)
+            for diag_msg in structured_diags:
+                if rn_fm.status is GuidanceCardStatus.ACTIVE:
+                    violations.append(
+                        LintViolation(
+                            guard="schema_and_ids",
+                            path=rel,
+                            message=diag_msg,
+                            severity=LintSeverity.ERROR,
+                        )
+                    )
+                else:
+                    warnings.append(
+                        LintViolation(
+                            guard="schema_and_ids",
+                            path=rel,
+                            message=diag_msg,
+                            severity=LintSeverity.WARNING,
+                        )
+                    )
             parsed_review_notes.append(note)
             continue
 
@@ -1124,6 +1337,103 @@ def lint_vault(
                     )
                 )
 
+        cards_by_id = {c.id: c for c in parsed_cards}
+        for checks_rel, checks_spec in sorted(parsed_checks, key=lambda item: item[0]):
+            if (
+                ignore_pending_approval_for is not None
+                and checks_spec.card_id == ignore_pending_approval_for
+            ):
+                continue
+            target_card = cards_by_id.get(checks_spec.card_id)
+            latest = approvals_map.get(checks_spec.card_id)
+            if target_card is None:
+                violations.append(
+                    LintViolation(
+                        guard="approval_integrity",
+                        path=checks_rel,
+                        message=(
+                            f"STALE_EVAL_SPEC: Guidance Card {checks_spec.card_id!r} "
+                            "not found in guidance/."
+                        ),
+                    )
+                )
+            elif target_card.status is not GuidanceCardStatus.ACTIVE:
+                violations.append(
+                    LintViolation(
+                        guard="approval_integrity",
+                        path=checks_rel,
+                        message=(
+                            f"STALE_EVAL_SPEC: Guidance Card {checks_spec.card_id!r} "
+                            f"is not active (status={target_card.status})."
+                        ),
+                    )
+                )
+            elif latest is None or latest.action is not ApprovalAction.APPROVE:
+                violations.append(
+                    LintViolation(
+                        guard="approval_integrity",
+                        path=checks_rel,
+                        message=(
+                            f"STALE_EVAL_SPEC: Guidance Card {checks_spec.card_id!r} "
+                            "has no active approve Approval Record."
+                        ),
+                    )
+                )
+            elif latest.spec_hash != target_card.spec_hash:
+                violations.append(
+                    LintViolation(
+                        guard="approval_integrity",
+                        path=checks_rel,
+                        message=(
+                            f"STALE_EVAL_SPEC: Guidance Card {checks_spec.card_id!r} "
+                            "on disk differs from its latest approved spec_hash."
+                        ),
+                    )
+                )
+            elif checks_spec.card_spec_hash != latest.spec_hash:
+                violations.append(
+                    LintViolation(
+                        guard="approval_integrity",
+                        path=checks_rel,
+                        message=(
+                            f"STALE_EVAL_SPEC: checks.json card_spec_hash "
+                            f"({checks_spec.card_spec_hash[:12]}...) differs from latest active "
+                            f"Approval Record ({latest.spec_hash[:12]}...)."
+                        ),
+                    )
+                )
+            else:
+                has_self_guidance = False
+                for inv in checks_spec.property_invariants:
+                    if (
+                        inv.kind == "core.guidance_injected"
+                        and str(inv.params.get("card_id", "")).strip() == checks_spec.card_id
+                    ):
+                        has_self_guidance = True
+                        if inv.params.get("spec_hash") != latest.spec_hash:
+                            violations.append(
+                                LintViolation(
+                                    guard="approval_integrity",
+                                    path=checks_rel,
+                                    message=(
+                                        f"STALE_EVAL_SPEC: invariant {inv.id!r} "
+                                        "pins stale spec_hash."
+                                    ),
+                                )
+                            )
+                            break
+                if not has_self_guidance:
+                    violations.append(
+                        LintViolation(
+                            guard="approval_integrity",
+                            path=checks_rel,
+                            message=(
+                                "STALE_EVAL_SPEC: checks.json is missing required self-card "
+                                "'core.guidance_injected' invariant."
+                            ),
+                        )
+                    )
+
     # Guard 4: Parametric rule scanner (guidance/ cards + split severity on inbox/ Review Notes)
     for card in sorted(parsed_cards, key=lambda c: c.id):
         violations.extend(_scan_parametric_card(card))
@@ -1145,9 +1455,90 @@ def lint_vault(
     return LintReport(violations=ordered_violations, warnings=ordered_warnings)
 
 
+def _lint_explicit_structured_blocks(
+    note: ReviewNote,
+    *,
+    registry: DomainPackRegistry | None = None,
+) -> list[str]:
+    """Validate explicitly tagged yaml invariants / yaml oracle blocks via DomainPackRegistry."""
+    diags: list[str] = []
+    loc = note.relative_path or note.frontmatter.target_card_id
+    domain = note.frontmatter.domain
+
+    sec3_has_tagged = False
+    try:
+        sec3_blocks = extract_fenced_blocks(
+            note.sections.property_invariants.content,
+            source_label=f"{loc} Section 3",
+        )
+        sec3_has_tagged = any(
+            len(b.tokens) == 2 and b.tokens[0] in {"yaml", "yml"} and b.tokens[1] == "invariants"
+            for b in sec3_blocks
+        )
+    except CompileError as exc:
+        if "invariants" in note.sections.property_invariants.content.lower():
+            diags.append(exc.message)
+
+    sec4_has_tagged = False
+    try:
+        sec4_blocks = extract_fenced_blocks(
+            note.sections.dynamic_oracle.content,
+            source_label=f"{loc} Section 4",
+        )
+        sec4_has_tagged = any(
+            len(b.tokens) == 2 and b.tokens[0] in {"yaml", "yml"} and b.tokens[1] == "oracle"
+            for b in sec4_blocks
+        )
+    except CompileError as exc:
+        if "oracle" in note.sections.dynamic_oracle.content.lower():
+            diags.append(exc.message)
+
+    if not sec3_has_tagged and not sec4_has_tagged:
+        return diags
+
+    effective_registry = registry if registry is not None else DomainPackRegistry()
+
+    if sec3_has_tagged:
+        try:
+            invariants = parse_review_note_invariants(note)
+        except CompileError as exc:
+            diags.append(exc.message)
+        else:
+            for inv in invariants:
+                try:
+                    checker = effective_registry.resolve_invariant_checker(
+                        inv.kind,
+                        domain=domain,
+                    )
+                    checker.validate_params(inv.params)
+                except (UnknownCheckKindError, MissingDomainPackError, ValidationError) as exc:
+                    diags.append(f"Invalid Section 3 invariant {inv.id!r} ({inv.kind}): {exc}")
+
+    if sec4_has_tagged:
+        try:
+            oracle = parse_review_note_oracle(note)
+        except CompileError as exc:
+            diags.append(exc.message)
+        else:
+            if oracle is not None:
+                try:
+                    runner = effective_registry.resolve_oracle_runner(
+                        oracle.kind,
+                        domain=domain,
+                    )
+                    runner.validate_spec(oracle.spec)
+                except (UnknownCheckKindError, MissingDomainPackError, ValidationError) as exc:
+                    diags.append(f"Invalid Section 4 Dynamic Oracle ({oracle.kind}): {exc}")
+
+    return diags
+
+
+scan_parametric_text = _scan_parametric_text
+
 __all__ = [
     "LintReport",
     "LintSeverity",
     "LintViolation",
     "lint_vault",
+    "scan_parametric_text",
 ]

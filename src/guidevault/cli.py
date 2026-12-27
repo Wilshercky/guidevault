@@ -8,9 +8,16 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from guidevault import __version__
+from guidevault.compiler import (
+    compile_all_evalsets,
+    compile_card_evalset,
+    compile_review_note,
+)
 from guidevault.errors import GuidevaultError
+from guidevault.evaluator import evaluate_vault_checks, parse_pack_options
 from guidevault.lint import lint_vault
 from guidevault.models import ApprovalAction, EvalExitCode, GuidanceCard, GuidancePriority
+from guidevault.promote import promote_review_note
 from guidevault.trace import review_invocation_trace
 from guidevault.vault import (
     append_approval,
@@ -21,12 +28,6 @@ from guidevault.vault import (
     load_guidance_card_file,
     load_guidance_cards,
 )
-
-_MILESTONE_STUBS: dict[str, str] = {
-    "compile": "issue #3 (M3 / T6: Review Note compiler)",
-    "promote": "issue #3 (M3 / T6: human-gated Review Note promotion)",
-    "eval": "issues #3 and #4 (M3 / T6 & M4 / T7: check & Domain Pack evaluator)",
-}
 
 
 def _resolve_card(vault_root: Path, card_ref: str) -> GuidanceCard | None:
@@ -177,6 +178,118 @@ def _cmd_trace_review(args: argparse.Namespace) -> int:
         f"{result.trace_html_relpath}"
     )
     return int(EvalExitCode.PASS)
+
+
+def _cmd_compile(args: argparse.Namespace) -> int:
+    vault_root = Path(args.vault)
+    note_arg: str | None = args.note_path
+    card_arg: str | None = args.card
+    compile_all: bool = bool(args.compile_all)
+    dry_run: bool = bool(args.dry_run)
+    sync_hash: bool = bool(args.sync_hash)
+
+    selected_modes = sum(bool(x) for x in (note_arg, card_arg, compile_all))
+    if selected_modes != 1:
+        print(
+            "guidevault compile requires exactly one target: <inbox/slug.md> --dry-run, "
+            "--card <card_id>, or --all.",
+            file=sys.stderr,
+        )
+        return int(EvalExitCode.ERROR)
+
+    try:
+        if note_arg is not None:
+            art = compile_review_note(vault_root, note_arg, dry_run=dry_run)
+            print(
+                f"Dry-run compiled {art.card_id} "
+                f"({len(art.checks.cases)} case(s), "
+                f"{len(art.checks.property_invariants)} invariant(s), "
+                f"oracle={'yes' if art.checks.dynamic_oracle else 'no'})"
+            )
+            return int(EvalExitCode.PASS)
+
+        if card_arg is not None:
+            art = compile_card_evalset(
+                vault_root,
+                card_arg,
+                sync_hash=sync_hash,
+                dry_run=dry_run,
+            )
+            verb = "Dry-run compiled" if dry_run else "Compiled"
+            print(
+                f"{verb} {art.card_id} -> {art.evalset_relpath} + {art.checks_relpath} "
+                f"({len(art.checks.cases)} case(s))"
+            )
+            return int(EvalExitCode.PASS)
+
+        arts = compile_all_evalsets(vault_root, sync_hash=sync_hash, dry_run=dry_run)
+        verb = "Dry-run compiled" if dry_run else "Compiled"
+        print(f"{verb} {len(arts)} evalset(s) in {vault_root}")
+        return int(EvalExitCode.PASS)
+    except (GuidevaultError, OSError, ValueError) as exc:
+        print(f"guidevault compile failed: {exc}", file=sys.stderr)
+        return int(EvalExitCode.ERROR)
+
+
+def _cmd_promote(args: argparse.Namespace) -> int:
+    vault_root = Path(args.vault)
+    try:
+        result = promote_review_note(
+            vault_root,
+            args.note_path,
+            approved_by=args.by,
+            note=args.note,
+            replace_checks=bool(args.replace_checks),
+            extra_denylist=list(args.denylist or []),
+        )
+    except (GuidevaultError, OSError, ValueError) as exc:
+        print(f"guidevault promote failed: {exc}", file=sys.stderr)
+        return int(EvalExitCode.ERROR)
+
+    print(
+        f"Promoted {result.card_id} (spec_hash={result.card_spec_hash[:12]}...) -> "
+        f"{result.card_relpath}, {result.retro_relpath}, {result.evalset_relpath}, "
+        f"{result.checks_relpath}; archived note to {result.processed_note_relpath}"
+    )
+    return int(EvalExitCode.PASS)
+
+
+def _cmd_eval(args: argparse.Namespace) -> int:
+    vault_root = Path(args.vault)
+    try:
+        pack_options = parse_pack_options(list(args.pack_option or []))
+        card_ids: list[str] | None = list(args.card) if args.card else None
+        if args.eval_all and card_ids:
+            print("Specify either --card or --all, not both.", file=sys.stderr)
+            return int(EvalExitCode.ERROR)
+        report = evaluate_vault_checks(
+            vault_root,
+            card_ids=card_ids,
+            traces_path=args.traces,
+            app_spec=args.app,
+            pack_options=pack_options,
+            output_path=args.output,
+            run_id=args.run_id,
+        )
+    except (GuidevaultError, OSError, ValueError) as exc:
+        print(f"guidevault eval failed: {exc}", file=sys.stderr)
+        return int(EvalExitCode.ERROR)
+
+    for res in report.results:
+        stream = sys.stdout if res.verdict.value == "PASS" else sys.stderr
+        print(
+            f"[{res.verdict}] {res.card_id} / {res.eval_id} / {res.check_id} ({res.kind}): "
+            f"{res.message}",
+            file=stream,
+        )
+
+    summary = (
+        f"guidevault eval ({report.driver}): "
+        f"{report.passed} passed, {report.failed} failed, {report.errored} errored "
+        f"(exit={int(report.exit_code)})"
+    )
+    print(summary, file=sys.stdout if report.exit_code is EvalExitCode.PASS else sys.stderr)
+    return int(report.exit_code)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -361,8 +474,125 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow overwriting an existing inbox/<slug>.md file.",
     )
 
-    for command, milestone in _MILESTONE_STUBS.items():
-        subparsers.add_parser(command, help=f"Scheduled in {milestone}.")
+    compile_parser = subparsers.add_parser(
+        "compile",
+        help="Compile Review Note (dry-run) or recompile evalsets/ without touching approvals.",
+    )
+    compile_parser.add_argument(
+        "note_path",
+        nargs="?",
+        default=None,
+        help="Vault-relative inbox/<slug>.md Review Note (requires --dry-run).",
+    )
+    compile_parser.add_argument(
+        "--vault",
+        default=".",
+        help="Guidance Vault root directory (default: current directory).",
+    )
+    compile_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate and compile in memory without writing files.",
+    )
+    compile_parser.add_argument(
+        "--card",
+        default=None,
+        help="Recompile evalsets/<card_id>.{evalset,checks}.json for a promoted card.",
+    )
+    compile_parser.add_argument(
+        "--all",
+        dest="compile_all",
+        action="store_true",
+        help="Recompile all evalsets/*.checks.json files in the vault.",
+    )
+    compile_parser.add_argument(
+        "--sync-hash",
+        action="store_true",
+        help="Update checks.json card_spec_hash to match the latest active Approval Record.",
+    )
+
+    promote_parser = subparsers.add_parser(
+        "promote",
+        help="Human-gated promotion of inbox/<slug>.md into guidance/, retros/ & evalsets/.",
+    )
+    promote_parser.add_argument(
+        "note_path",
+        help="Vault-relative inbox/<slug>.md Review Note path.",
+    )
+    promote_parser.add_argument(
+        "--vault",
+        default=".",
+        help="Guidance Vault root directory (default: current directory).",
+    )
+    promote_parser.add_argument(
+        "--by",
+        required=True,
+        help="Human reviewer identifier.",
+    )
+    promote_parser.add_argument(
+        "--note",
+        default="",
+        help="Optional reviewer approval note.",
+    )
+    promote_parser.add_argument(
+        "--replace-checks",
+        action="store_true",
+        help="Replace existing invariants/oracle instead of additive merge.",
+    )
+    promote_parser.add_argument(
+        "--denylist",
+        action="append",
+        default=[],
+        help="Additional clean-room denylist term (repeatable).",
+    )
+
+    eval_parser = subparsers.add_parser(
+        "eval",
+        help="Evaluate compiled evalsets/ via --traces JSONL replay or --app core ADK Runner.",
+    )
+    eval_parser.add_argument(
+        "--vault",
+        default=".",
+        help="Guidance Vault root directory (default: current directory).",
+    )
+    eval_parser.add_argument(
+        "--card",
+        action="append",
+        default=[],
+        help="Guidance Card id to evaluate (repeatable).",
+    )
+    eval_parser.add_argument(
+        "--all",
+        dest="eval_all",
+        action="store_true",
+        help="Evaluate all compiled evalsets/*.checks.json in the vault.",
+    )
+    eval_parser.add_argument(
+        "--traces",
+        default=None,
+        help="Path to offline JSONL trace file for replay evaluation.",
+    )
+    eval_parser.add_argument(
+        "--app",
+        default=None,
+        help="ADK App target '<pkg.mod:app>' evaluated via core ADK Runner.",
+    )
+    eval_parser.add_argument(
+        "--pack-option",
+        action="append",
+        default=[],
+        help="Domain Pack option in 'key=value' form (repeatable).",
+    )
+    eval_parser.add_argument(
+        "--output",
+        default=None,
+        help="Vault-fenced path to write JSON evaluation report.",
+    )
+    eval_parser.add_argument(
+        "--run-id",
+        default=None,
+        help="Run identifier; writes report to state/reports/<run_id>.json if --output omitted.",
+    )
 
     return parser
 
@@ -395,13 +625,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_trace_review(args)
         print("Usage: guidevault trace review <invocation_id> [--vault <path>]", file=sys.stderr)
         return int(EvalExitCode.ERROR)
+    if command == "compile":
+        return _cmd_compile(args)
+    if command == "promote":
+        return _cmd_promote(args)
+    if command == "eval":
+        return _cmd_eval(args)
 
-    milestone = _MILESTONE_STUBS[command]
-    print(
-        f"guidevault {command!r} is not implemented in the v0.1.0 bootstrap skeleton; "
-        f"tracked in {milestone}.",
-        file=sys.stderr,
-    )
+    print(f"Unknown guidevault command: {command!r}", file=sys.stderr)
     return int(EvalExitCode.ERROR)
 
 
