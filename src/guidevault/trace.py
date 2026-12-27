@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import re
@@ -12,7 +13,13 @@ from typing import Any, cast
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from guidevault.errors import GuidevaultError
+from guidevault.errors import (
+    GuidevaultError,
+    PathFenceViolationError,
+    TraceCorruptError,
+    TraceNotFoundError,
+    TraceReviewOutputExistsError,
+)
 from guidevault.models import (
     GuidanceCardStatus,
     GuidancePriority,
@@ -234,7 +241,19 @@ def _validate_invocation_id_or_raise(invocation_id: str) -> str:
     try:
         return validate_safe_identifier(invocation_id, "invocation_id")
     except ValueError as exc:
-        raise GuidevaultError(f"Path fence violation: {exc}") from exc
+        raise PathFenceViolationError(f"Path fence violation: {exc}") from exc
+
+
+def _default_review_slug(invocation_id: str) -> str:
+    """Derive a deterministic Review Note slug bounded to <= 128 safe identifier characters."""
+    candidate = f"review_{invocation_id}"
+    if len(candidate) <= 128:
+        return candidate
+    digest = hashlib.sha256(invocation_id.encode("utf-8")).hexdigest()[:12]
+    prefix = "review_"
+    suffix = f"_{digest}"
+    max_body = 128 - len(prefix) - len(suffix)
+    return f"{prefix}{invocation_id[:max_body]}{suffix}"
 
 
 def save_invocation_trace(
@@ -290,11 +309,11 @@ def _load_matching_audit_events(vault_root: Path, invocation_id: str) -> list[di
         try:
             item: Any = json.loads(line)
         except json.JSONDecodeError as exc:
-            raise GuidevaultError(
+            raise TraceCorruptError(
                 f"state/audit_events.jsonl:{lineno}: malformed JSONL record: {exc.msg}"
             ) from exc
         if not isinstance(item, dict):
-            raise GuidevaultError(
+            raise TraceCorruptError(
                 f"state/audit_events.jsonl:{lineno}: AuditEvent record must be a JSON object."
             )
         typed_item = cast(dict[str, Any], item)
@@ -321,13 +340,13 @@ def load_invocation_trace(vault_root: Path | str, invocation_id: str) -> Invocat
         try:
             raw_obj: Any = json.loads(json_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
-            raise GuidevaultError(f"{rel_json}: malformed JSON trace: {exc.msg}") from exc
+            raise TraceCorruptError(f"{rel_json}: malformed JSON trace: {exc.msg}") from exc
         try:
             loaded = InvocationTrace.model_validate(raw_obj)
         except ValidationError as exc:
-            raise GuidevaultError(f"{rel_json}: invalid InvocationTrace schema: {exc}") from exc
+            raise TraceCorruptError(f"{rel_json}: invalid InvocationTrace schema: {exc}") from exc
         if loaded.invocation_id != inv_id:
-            raise GuidevaultError(
+            raise TraceCorruptError(
                 f"{rel_json}: invocation_id mismatch (expected {inv_id!r}, "
                 f"found {loaded.invocation_id!r})."
             )
@@ -343,26 +362,26 @@ def load_invocation_trace(vault_root: Path | str, invocation_id: str) -> Invocat
             raw_jsonl = resolved_jsonl.read_text(encoding="utf-8")
             for lineno, line in enumerate(_split_physical_jsonl(raw_jsonl), start=1):
                 if not line.strip():
-                    raise GuidevaultError(
+                    raise TraceCorruptError(
                         f"state/traces.jsonl:{lineno}: empty or whitespace-only JSONL line."
                     )
                 try:
                     obj: Any = json.loads(line)
                 except json.JSONDecodeError as exc:
-                    raise GuidevaultError(
+                    raise TraceCorruptError(
                         f"state/traces.jsonl:{lineno}: malformed JSONL record: {exc.msg}"
                     ) from exc
                 try:
                     candidate = InvocationTrace.model_validate(obj)
                 except ValidationError as exc:
-                    raise GuidevaultError(
+                    raise TraceCorruptError(
                         f"state/traces.jsonl:{lineno}: invalid InvocationTrace schema: {exc}"
                     ) from exc
                 if candidate.invocation_id == inv_id:
                     loaded = candidate
 
     if loaded is None:
-        raise GuidevaultError(
+        raise TraceNotFoundError(
             f"Invocation trace {inv_id!r} not found in state/traces/ or state/traces.jsonl."
         )
 
@@ -461,19 +480,24 @@ def render_trace_html(
         else ""
     )
 
-    # session.state == {} verdict
-    state_is_clean = clean.session_state_empty and len(clean.session_state_keys) == 0
-    if state_is_clean:
+    # Tri-state session.state verdict (True=observed empty, False=non-empty, None=unobserved).
+    if clean.session_state_empty is True and len(clean.session_state_keys) == 0:
         state_verdict_html = (
             '<div class="verdict-ok"><strong>VERDICT:</strong> '
-            "<code>session.state == {}</code> confirmed (zero runtime state mutation).</div>"
+            "<code>session.state == {}</code> observed in captured callback snapshot(s).</div>"
         )
-    else:
+    elif clean.session_state_empty is False or len(clean.session_state_keys) > 0:
         keys_joined = ", ".join(_esc(k) for k in clean.session_state_keys) or "(non-empty state)"
         state_verdict_html = (
             '<div class="verdict-warn" role="alert"><strong>VERDICT WARNING:</strong> '
-            f"Non-empty <code>session.state</code> detected! Keys: <code>{keys_joined}</code>"
-            "</div>"
+            "Non-empty <code>session.state</code> detected in captured callback snapshot(s)! "
+            f"Keys: <code>{keys_joined}</code></div>"
+        )
+    else:
+        state_verdict_html = (
+            '<div class="verdict-unverified" role="status"><strong>VERDICT UNVERIFIED:</strong> '
+            "<code>session.state</code> was not observed in captured callback snapshots "
+            "(unobserved/unverified).</div>"
         )
 
     # on_event_callback records keyed by invocation_id
@@ -562,6 +586,8 @@ def render_trace_html(
         "border-radius: 6px; padding: 0.75rem 1rem; margin-bottom: 1rem; }\n"
         "    .verdict-warn { background: #fee2e2; border: 2px solid #dc2626; color: #7f1d1d; "
         "border-radius: 6px; padding: 0.75rem 1rem; margin-bottom: 1rem; }\n"
+        "    .verdict-unverified { background: #f1f5f9; border: 2px solid #64748b; "
+        "color: #334155; border-radius: 6px; padding: 0.75rem 1rem; margin-bottom: 1rem; }\n"
         "    .muted { color: #64748b; }\n"
         "    .meta-grid { display: flex; flex-wrap: wrap; gap: 1rem; font-size: 0.92rem; }\n"
         "  </style>\n"
@@ -676,11 +702,11 @@ def review_invocation_trace(
         extra_denylist=extra_denylist,
     )
 
-    resolved_slug = slug if slug is not None else f"review_{inv_id}"
+    resolved_slug = slug if slug is not None else _default_review_slug(inv_id)
     try:
         resolved_slug = validate_safe_identifier(resolved_slug, "slug")
     except ValueError as exc:
-        raise GuidevaultError(f"Path fence violation: {exc}") from exc
+        raise PathFenceViolationError(f"Path fence violation: {exc}") from exc
 
     trace_html_rel = f"state/traces/{inv_id}.html"
     review_note_rel = f"inbox/{resolved_slug}.md"
@@ -699,7 +725,7 @@ def review_invocation_trace(
     )
 
     if note_path.exists() and not overwrite:
-        raise GuidevaultError(
+        raise TraceReviewOutputExistsError(
             f"{review_note_rel} already exists; pass --overwrite or a different --slug "
             "to avoid clobbering human edits."
         )

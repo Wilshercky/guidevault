@@ -45,11 +45,53 @@ class MissingDomainPackError(GuidevaultError):
     code: ClassVar[str] = "MISSING_DOMAIN_PACK"
 
 
+class PathFenceViolationError(GuidevaultError):
+    """Raised when a path or identifier violates the vault path/symlink fence."""
+
+    code: ClassVar[str] = "PATH_FENCE_VIOLATION"
+
+
+class ReviewNoteFormatError(GuidevaultError):
+    """Raised when a Review Note violates frontmatter or 5-section Markdown structure."""
+
+    code: ClassVar[str] = "REVIEW_NOTE_FORMAT"
+
+
+class ReviewNoteValidationError(GuidevaultError):
+    """Raised when a Review Note fails minimum-check, reference, or promotion validation."""
+
+    code: ClassVar[str] = "REVIEW_NOTE_VALIDATION"
+
+
+class TraceNotFoundError(GuidevaultError):
+    """Raised when an invocation_id is missing or unobserved in runtime or trace storage."""
+
+    code: ClassVar[str] = "TRACE_NOT_FOUND"
+
+
+class TraceCorruptError(GuidevaultError):
+    """Raised when a persisted trace record is malformed or mixes invocation IDs."""
+
+    code: ClassVar[str] = "TRACE_CORRUPT"
+
+
+class TraceReviewOutputExistsError(GuidevaultError):
+    """Raised when trace review would overwrite an existing inbox/ Review Note without overwrite."""
+
+    code: ClassVar[str] = "TRACE_REVIEW_OUTPUT_EXISTS"
+
+
 __all__ = [
     "GuidevaultError",
     "MissingDomainPackError",
     "MissingSweepParamError",
+    "PathFenceViolationError",
+    "ReviewNoteFormatError",
+    "ReviewNoteValidationError",
     "StaleEvalSpecError",
     "TamperOrUnapprovedError",
+    "TraceCorruptError",
+    "TraceNotFoundError",
+    "TraceReviewOutputExistsError",
     "UnknownCheckKindError",
 ]

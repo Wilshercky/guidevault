@@ -7,10 +7,19 @@ import json
 import re
 from datetime import datetime, timedelta
 from enum import IntEnum, StrEnum
-from pathlib import PurePosixPath
-from typing import Any, Literal
+from pathlib import Path, PurePosixPath
+from typing import Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+import yaml
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 _STRICT_CONFIG = ConfigDict(frozen=True, extra="forbid")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -64,49 +73,139 @@ def validate_trace_html_relpath(value: str) -> str:
     return stripped
 
 
-def _section_has_substantive_content(content: str) -> bool:
+_LIST_PREFIX_RE = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
+_TASK_BOX_PREFIX_RE = re.compile(r"^\[[ xX]?\]\s*")
+_PLACEHOLDER_STANDALONE: frozenset[str] = frozenset(
+    {
+        "none",
+        "n/a",
+        "na",
+        "optional",
+        "tbd",
+        "todo",
+        "pending",
+        "placeholder",
+        "fixme",
+        "wip",
+    }
+)
+_PLACEHOLDER_PREFIXES: tuple[str, ...] = (
+    "todo:",
+    "todo ",
+    "tbd:",
+    "tbd ",
+    "fixme:",
+    "fixme ",
+    "placeholder:",
+    "placeholder ",
+    "pending:",
+    "pending ",
+    "n/a:",
+    "none:",
+)
+
+
+def _normalize_bullet_line(line: str) -> str:
+    """Strip leading Markdown list markers, task checkboxes, and outer whitespace."""
+    text = line.strip()
+    while True:
+        updated = _LIST_PREFIX_RE.sub("", text, count=1).strip()
+        updated = _TASK_BOX_PREFIX_RE.sub("", updated, count=1).strip()
+        if updated == text:
+            break
+        text = updated
+    if text in {"-", "*", "+"}:
+        return ""
+    return text
+
+
+def _is_placeholder_text(text: str) -> bool:
+    """Return True when normalized text is empty or a standalone placeholder token."""
+    cleaned = text.strip().strip("`").strip()
+    if not cleaned:
+        return True
+    lowered = cleaned.lower()
+    stripped_punct = lowered.rstrip(".:;!")
+    if stripped_punct in _PLACEHOLDER_STANDALONE:
+        return True
+    return lowered.startswith(_PLACEHOLDER_PREFIXES)
+
+
+def is_sweep_profile_yaml_mapping(parsed: Any) -> bool:
+    """Return True when parsed YAML strictly validates as a SweepProfile with >= 1 slice."""
+    if not isinstance(parsed, dict):
+        return False
+    typed_parsed = cast(dict[Any, Any], parsed)
+    if "sweep_profile" in typed_parsed:
+        if set(typed_parsed.keys()) != {"sweep_profile"}:
+            return False
+        candidate: Any = typed_parsed["sweep_profile"]
+    else:
+        candidate = typed_parsed
+    if not isinstance(candidate, dict):
+        return False
+    try:
+        profile = SweepProfile.model_validate(candidate)
+    except ValidationError:
+        return False
+    return bool(profile.name.strip()) and len(profile.slices) >= 1
+
+
+def _section_has_substantive_content(
+    content: str,
+    *,
+    exclude_sweep_profiles: bool = False,
+) -> bool:
     """Return True when a Review Note section has non-comment, non-placeholder content."""
     without_html_comments = re.sub(r"<!--.*?-->", "", content, flags=re.DOTALL)
-    in_fence = False
-    fence_char = ""
-    fence_len = 0
-    for raw_line in without_html_comments.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        stripped = raw_line.strip()
-        if not in_fence:
-            fence_match = re.match(r"^(`{3,}|~{3,})", stripped)
-            if fence_match is not None:
-                in_fence = True
-                fence_char = fence_match.group(1)[0]
-                fence_len = len(fence_match.group(1))
-                continue
-            if not stripped:
-                continue
-            normalized = stripped.lower()
-            if normalized in {
-                "-",
-                "*",
-                "- [ ]",
-                "* [ ]",
-                "none",
-                "n/a",
-                "na",
-                "optional",
-                "tbd",
-                "todo",
-            }:
-                continue
-            if normalized.startswith(("todo:", "- todo:", "* todo:", "tbd:", "- tbd:")):
-                continue
+    lines = without_html_comments.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        fence_match = re.match(r"^(`{3,}|~{3,})[ \t]*([A-Za-z0-9_-]*)", stripped)
+        if fence_match is not None:
+            fence_char = fence_match.group(1)[0]
+            fence_len = len(fence_match.group(1))
+            fence_lang = fence_match.group(2).lower()
+            block_lines: list[str] = []
+            idx += 1
+            while idx < len(lines):
+                close_stripped = lines[idx].strip()
+                if (
+                    close_stripped.startswith(fence_char * fence_len)
+                    and close_stripped.strip(fence_char) == ""
+                ):
+                    idx += 1
+                    break
+                block_lines.append(lines[idx])
+                idx += 1
+
+            block_text = "\n".join(block_lines)
+            if exclude_sweep_profiles and fence_lang in {"yaml", "yml", ""}:
+                try:
+                    parsed: Any = yaml.safe_load(block_text)
+                except yaml.YAMLError:
+                    parsed = None
+                if is_sweep_profile_yaml_mapping(parsed):
+                    continue
+
+            for raw_inner in block_lines:
+                inner = raw_inner.strip()
+                if not inner or inner.startswith("#"):
+                    continue
+                if inner.lower() in {"[]", "{}", "null", "none", "~"}:
+                    continue
+                if _is_placeholder_text(inner):
+                    continue
+                return True
+            continue
+
+        normalized = _normalize_bullet_line(stripped)
+        if not _is_placeholder_text(normalized):
             return True
-        else:
-            if stripped.startswith(fence_char * fence_len) and stripped.strip(fence_char) == "":
-                in_fence = False
-                continue
-            if not stripped or stripped.startswith("#"):
-                continue
-            if stripped.lower() in {"[]", "{}", "null", "none", "~"}:
-                continue
-            return True
+        idx += 1
+
     return False
 
 
@@ -574,6 +673,11 @@ class ReviewNoteSection(BaseModel):
         """Return True when section contains non-comment, non-placeholder content."""
         return _section_has_substantive_content(self.content)
 
+    @property
+    def has_substantive_check_content(self) -> bool:
+        """Return True when section contains substantive content excluding Sweep Profiles."""
+        return _section_has_substantive_content(self.content, exclude_sweep_profiles=True)
+
 
 class ReviewNoteSections(BaseModel):
     """Ordered 5-section structure of an Obsidian Review Note."""
@@ -596,19 +700,29 @@ class ReviewNote(BaseModel):
     sections: ReviewNoteSections
     body: str = ""
     relative_path: str | None = None
+    _vault_root: Path | None = PrivateAttr(default=None)
+
+    def bind_vault_root(self, vault_root: Path) -> None:
+        """Attach resolved vault_root metadata for disk-backed validation helpers."""
+        self._vault_root = vault_root.resolve()
+
+    @property
+    def bound_vault_root(self) -> Path | None:
+        """Return the resolved vault_root if loaded from disk, else None."""
+        return self._vault_root
 
     @property
     def has_minimum_checks(self) -> bool:
         """Return True when >= 1 Property Invariant (Sec 3) or Dynamic Oracle (Sec 4) exists."""
         return (
-            self.sections.property_invariants.has_substantive_content
-            or self.sections.dynamic_oracle.has_substantive_content
+            self.sections.property_invariants.has_substantive_check_content
+            or self.sections.dynamic_oracle.has_substantive_check_content
         )
 
     @property
     def has_general_rule(self) -> bool:
         """Return True when Section 2 (General rule) has substantive rule text."""
-        return self.sections.general_rule.has_substantive_content
+        return self.sections.general_rule.has_substantive_check_content
 
     @property
     def is_promotion_ready(self) -> bool:
@@ -630,7 +744,7 @@ class InvocationTrace(BaseModel):
     guidance_block: str = ""
     events: tuple[SanitizedTraceEvent, ...] = ()
     audit_events: tuple[dict[str, Any], ...] = ()
-    session_state_empty: bool = True
+    session_state_empty: bool | None = None
     session_state_keys: tuple[str, ...] = ()
     defect_summary: str = ""
     final_response: str | None = None
@@ -647,6 +761,27 @@ class InvocationTrace(BaseModel):
         if value is None:
             return None
         return _validate_utc_iso8601(value)
+
+    @model_validator(mode="after")
+    def _check_invocation_and_state_consistency(self) -> InvocationTrace:
+        if self.session_state_keys and self.session_state_empty is not False:
+            raise ValueError(
+                "session_state_empty must be False when session_state_keys is non-empty."
+            )
+        for ev in self.events:
+            if ev.invocation_id != self.invocation_id:
+                raise ValueError(
+                    f"Callback event {ev.event_id!r} belongs to invocation_id "
+                    f"{ev.invocation_id!r}, expected {self.invocation_id!r}."
+                )
+        for audit_ev in self.audit_events:
+            ev_inv = audit_ev.get("invocation_id")
+            if ev_inv not in (None, "", self.invocation_id):
+                raise ValueError(
+                    f"AuditEvent belongs to invocation_id {ev_inv!r}, "
+                    f"expected {self.invocation_id!r}."
+                )
+        return self
 
 
 class SweepSlice(BaseModel):
@@ -693,6 +828,7 @@ __all__ = [
     "WorldFact",
     "WorldFactFrontmatter",
     "compute_card_spec_hash",
+    "is_sweep_profile_yaml_mapping",
     "normalize_markdown_body",
     "validate_safe_identifier",
     "validate_trace_html_relpath",

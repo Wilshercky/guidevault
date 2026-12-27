@@ -17,6 +17,7 @@ from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins import BasePlugin
 
+from guidevault.errors import TraceNotFoundError
 from guidevault.models import (
     CaseRunRecord,
     InjectedCardRef,
@@ -125,7 +126,7 @@ class GuidevaultAdkPlugin(BasePlugin):
         self._guidance_blocks: dict[str, str] = {}
         self._agent_names: dict[str, str] = {}
         self._user_prompts: dict[str, str] = {}
-        self._session_state_empty: dict[str, bool] = {}
+        self._session_state_empty: dict[str, bool | None] = {}
         self._session_state_keys: dict[str, tuple[str, ...]] = {}
 
     def _register_invocation_locked(self, invocation_id: str) -> None:
@@ -271,12 +272,14 @@ class GuidevaultAdkPlugin(BasePlugin):
         session = getattr(invocation_context, "session", None)
         raw_state = getattr(session, "state", None) if session is not None else None
         observed_keys: tuple[str, ...] = ()
-        state_is_empty = True
+        observed_state_empty: bool | None = None
         if isinstance(raw_state, Mapping):
             typed_state = cast(Mapping[Any, Any], raw_state)
             if len(typed_state) > 0:
-                state_is_empty = False
+                observed_state_empty = False
                 observed_keys = tuple(sorted(self.sanitize_text(str(k)) for k in typed_state))
+            else:
+                observed_state_empty = True
 
         with self._lock:
             self._register_invocation_locked(invocation_id)
@@ -285,8 +288,12 @@ class GuidevaultAdkPlugin(BasePlugin):
                 bucket = deque[SanitizedTraceEvent](maxlen=self._max_events_per_invocation)
                 self._traces[invocation_id] = bucket
             bucket.append(trace_event)
-            prev_empty = self._session_state_empty.get(invocation_id, True)
-            self._session_state_empty[invocation_id] = prev_empty and state_is_empty
+            if observed_state_empty is not None:
+                prev_empty = self._session_state_empty.get(invocation_id)
+                if prev_empty is None:
+                    self._session_state_empty[invocation_id] = observed_state_empty
+                else:
+                    self._session_state_empty[invocation_id] = prev_empty and observed_state_empty
             if observed_keys:
                 prev_keys = set(self._session_state_keys.get(invocation_id, ()))
                 prev_keys.update(observed_keys)
@@ -351,7 +358,7 @@ class GuidevaultAdkPlugin(BasePlugin):
                 ref.model_copy(deep=True) for ref in self._injected_cards.get(invocation_id, ())
             )
             prompt = self._user_prompts.get(invocation_id, "")
-            state_empty = self._session_state_empty.get(invocation_id, True)
+            state_empty = self._session_state_empty.get(invocation_id)
 
         tool_calls = tuple(copy.deepcopy(call) for ev in events for call in ev.tool_calls)
         tool_responses = tuple(copy.deepcopy(resp) for ev in events for resp in ev.tool_responses)
@@ -368,7 +375,7 @@ class GuidevaultAdkPlugin(BasePlugin):
             tool_calls=tool_calls,
             tool_responses=tool_responses,
             final_response=final_response,
-            session_state_mutated=not state_empty,
+            session_state_mutated=state_empty is False,
         )
 
     def build_invocation_trace(
@@ -381,6 +388,10 @@ class GuidevaultAdkPlugin(BasePlugin):
     ) -> InvocationTrace:
         """Build a sanitized InvocationTrace from buffered runtime state for invocation_id."""
         with self._lock:
+            if invocation_id not in self._invocation_order:
+                raise TraceNotFoundError(
+                    f"Invocation {invocation_id!r} has not been observed by GuidevaultAdkPlugin."
+                )
             events = tuple(ev.model_copy(deep=True) for ev in self._traces.get(invocation_id, ()))
             injected = tuple(
                 ref.model_copy(deep=True) for ref in self._injected_cards.get(invocation_id, ())
@@ -389,7 +400,7 @@ class GuidevaultAdkPlugin(BasePlugin):
             guidance_block = self._guidance_blocks.get(invocation_id, "")
             agent_name = self._agent_names.get(invocation_id, "")
             prompt = self._user_prompts.get(invocation_id, "")
-            state_empty = self._session_state_empty.get(invocation_id, True)
+            state_empty = self._session_state_empty.get(invocation_id)
             state_keys = self._session_state_keys.get(invocation_id, ())
 
         normalized_audits: list[dict[str, Any]] = []

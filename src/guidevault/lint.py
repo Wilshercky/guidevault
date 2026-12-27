@@ -21,10 +21,11 @@ from guidevault.models import (
     IncidentRetroFrontmatter,
     ReviewNote,
     ReviewNoteFrontmatter,
-    SweepProfile,
     WorldFactFrontmatter,
+    is_sweep_profile_yaml_mapping,
 )
 from guidevault.review_note import (
+    find_missing_review_note_file_refs,
     parse_review_note_sections,
     validate_review_note_relpath_on_disk,
 )
@@ -217,8 +218,8 @@ _PINNED_YAML_FILTER_RE = re.compile(
     re.IGNORECASE,
 )
 _PINNED_PROSE_REGION_RE = re.compile(
-    r"\b(?:[Ff]ilter(?:ed)?\s+(?:to|by|for|on)|[Oo]nly\s+(?:include|for|in)"
-    r"|[Hh]ardcode(?:d)?\s+(?:to|for)?)\s+(?:region\s+|country\s+|market\s+)?"
+    r"\b(?i:filter(?:ed)?\s+(?:to|by|for|on)|only\s+(?:include|for|in)"
+    r"|hardcode(?:d)?\s+(?:to|for)?)\s+(?i:region\s+|country\s+|market\s+)?"
     r"(?:EMEA|APAC|AMER|LATAM|NA|US|EU|UK)\b"
 )
 _CORP_ENTITY_NAME_RE = re.compile(
@@ -231,8 +232,8 @@ _CONCRETE_ENTITY_ID_RE = re.compile(
     re.IGNORECASE,
 )
 _PINNED_PROSE_ENTITY_RE = re.compile(
-    r"\b(?:for|exclude|include|only)\s+"
-    r"(?:customer|client|account|merchant|vendor|company)\s+"
+    r"\b(?i:for|exclude|include|only)\s+"
+    r"(?i:customer|client|account|merchant|vendor|company)\s+"
     r"['\"]?([A-Z][A-Za-z0-9_-]{2,})['\"]?"
 )
 _NON_ENTITY_ACRONYMS: frozenset[str] = frozenset(
@@ -363,22 +364,7 @@ def _is_policy_definition_table(header_line: str) -> bool:
 
 def _is_sweep_profile_yaml(parsed: Any) -> bool:
     """Return True when parsed YAML strictly validates as a SweepProfile with >= 1 slice."""
-    if not isinstance(parsed, dict):
-        return False
-    typed_parsed = cast(dict[Any, Any], parsed)
-    if "sweep_profile" in typed_parsed:
-        if set(typed_parsed.keys()) != {"sweep_profile"}:
-            return False
-        candidate: Any = typed_parsed["sweep_profile"]
-    else:
-        candidate = typed_parsed
-    if not isinstance(candidate, dict):
-        return False
-    try:
-        profile = SweepProfile.model_validate(candidate)
-    except ValidationError:
-        return False
-    return bool(profile.name.strip()) and len(profile.slices) >= 1
+    return is_sweep_profile_yaml_mapping(parsed)
 
 
 def _is_invariant_yaml(parsed: Any) -> bool:
@@ -903,6 +889,7 @@ def lint_vault(
                     )
 
             source_retro_raw = fm_data.get("source_retro")
+            source_retro_path_bad = False
             if isinstance(source_retro_raw, str):
                 try:
                     validate_review_note_relpath_on_disk(
@@ -912,6 +899,7 @@ def lint_vault(
                         require_traces_html=False,
                     )
                 except GuidevaultError as exc:
+                    source_retro_path_bad = True
                     violations.append(
                         LintViolation(
                             guard="path_fence",
@@ -923,6 +911,8 @@ def lint_vault(
             fm_for_schema = dict(fm_data)
             if trace_html_path_bad:
                 fm_for_schema["trace_html"] = None
+            if source_retro_path_bad:
+                fm_for_schema["source_retro"] = None
 
             try:
                 rn_fm = ReviewNoteFrontmatter.model_validate(fm_for_schema)
@@ -935,6 +925,28 @@ def lint_vault(
                     )
                 )
                 continue
+
+            # Check explicit file references (trace_html & path-form source_retro) exist on disk.
+            missing_file_refs = find_missing_review_note_file_refs(root_resolved, rn_fm)
+            for ref_msg in missing_file_refs:
+                if rn_fm.status is GuidanceCardStatus.ACTIVE:
+                    violations.append(
+                        LintViolation(
+                            guard="schema_and_ids",
+                            path=rel,
+                            message=ref_msg,
+                            severity=LintSeverity.ERROR,
+                        )
+                    )
+                else:
+                    warnings.append(
+                        LintViolation(
+                            guard="schema_and_ids",
+                            path=rel,
+                            message=ref_msg,
+                            severity=LintSeverity.WARNING,
+                        )
+                    )
 
             norm_lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
             body_start = 1

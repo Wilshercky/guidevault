@@ -11,7 +11,12 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
-from guidevault.errors import GuidevaultError
+from guidevault.errors import (
+    GuidevaultError,
+    PathFenceViolationError,
+    ReviewNoteFormatError,
+    ReviewNoteValidationError,
+)
 from guidevault.models import (
     GuidanceCardStatus,
     GuidancePriority,
@@ -90,26 +95,26 @@ def parse_review_note_sections(
         seen.add(heading)
 
     if unexpected:
-        raise GuidevaultError(
+        raise ReviewNoteFormatError(
             f"{source_label}: Unexpected level-2 heading(s) in Review Note: "
             f"{', '.join(repr(h) for h in unexpected)}."
         )
     if duplicates:
-        raise GuidevaultError(
+        raise ReviewNoteFormatError(
             f"{source_label}: Duplicate Review Note section heading(s): "
             f"{', '.join(repr(h) for h in duplicates)}."
         )
 
     missing = [h for h in REVIEW_NOTE_HEADINGS if h not in seen]
     if missing:
-        raise GuidevaultError(
+        raise ReviewNoteFormatError(
             f"{source_label}: Missing required Review Note section heading(s): "
             f"{', '.join(repr(h) for h in missing)}."
         )
 
     observed_order = tuple(h for h, _ in found_headings)
     if observed_order != REVIEW_NOTE_HEADINGS:
-        raise GuidevaultError(
+        raise ReviewNoteFormatError(
             f"{source_label}: Out-of-order Review Note sections; expected exact order "
             f"{list(REVIEW_NOTE_HEADINGS)!r}, got {list(observed_order)!r}."
         )
@@ -118,10 +123,16 @@ def parse_review_note_sections(
     for pos, (heading, heading_idx) in enumerate(found_headings):
         next_idx = found_headings[pos + 1][1] if pos + 1 < len(found_headings) else len(lines)
         content_lines = lines[heading_idx + 1 : next_idx]
-        content = "\n".join(content_lines).strip("\n")
+        leading_trimmed = 0
+        while leading_trimmed < len(content_lines) and content_lines[leading_trimmed] == "":
+            leading_trimmed += 1
+        trailing_end = len(content_lines)
+        while trailing_end > leading_trimmed and content_lines[trailing_end - 1] == "":
+            trailing_end -= 1
+        content = "\n".join(content_lines[leading_trimmed:trailing_end])
         start_line = body_start_line + heading_idx
-        content_start_line = body_start_line + heading_idx + 1
-        end_line = max(start_line, body_start_line + next_idx - 1)
+        content_start_line = body_start_line + heading_idx + 1 + leading_trimmed
+        end_line = max(start_line, body_start_line + heading_idx + trailing_end)
         built_sections.append(
             ReviewNoteSection(
                 heading=heading,
@@ -148,11 +159,16 @@ def parse_review_note(
     relative_path: str | None = None,
 ) -> ReviewNote:
     """Parse and strictly validate frontmatter + 5-section Obsidian Review Note body."""
-    fm_data, body = parse_markdown_frontmatter(raw_text, source_label=source_label)
+    try:
+        fm_data, body = parse_markdown_frontmatter(raw_text, source_label=source_label)
+    except GuidevaultError as exc:
+        raise ReviewNoteFormatError(exc.message) from exc
     try:
         fm = ReviewNoteFrontmatter.model_validate(fm_data)
     except ValidationError as exc:
-        raise GuidevaultError(f"{source_label}: invalid Review Note frontmatter: {exc}") from exc
+        raise ReviewNoteFormatError(
+            f"{source_label}: invalid Review Note frontmatter: {exc}"
+        ) from exc
 
     sections = parse_review_note_sections(
         body,
@@ -173,10 +189,16 @@ def _check_no_symlink_components(vault_root: Path, rel_parts: Sequence[str], *, 
     for part in rel_parts:
         current = current / part
         if current.is_symlink():
-            raise GuidevaultError(
+            raise PathFenceViolationError(
                 f"Path fence violation: {label} traverses symlink at "
                 f"{current.relative_to(vault_root).as_posix()!r}."
             )
+
+
+def is_path_form_source_retro(value: str) -> bool:
+    """Return True when source_retro is a relative file path rather than a bare retro ID."""
+    stripped = value.strip()
+    return "/" in stripped or stripped.lower().endswith(".md")
 
 
 def validate_review_note_relpath_on_disk(
@@ -190,16 +212,16 @@ def validate_review_note_relpath_on_disk(
     root_resolved = vault_root.resolve()
     stripped = rel_path.strip()
     if not stripped or "\x00" in stripped or "\\" in stripped:
-        raise GuidevaultError(
+        raise PathFenceViolationError(
             f"Path fence violation: {field_name} {rel_path!r} contains disallowed characters."
         )
     if stripped.startswith("/") or _WINDOWS_DRIVE_RE.match(stripped):
-        raise GuidevaultError(
+        raise PathFenceViolationError(
             f"Path fence violation: {field_name} {rel_path!r} must be vault-relative."
         )
     raw_segments = stripped.split("/")
     if any(seg in {"", ".", ".."} for seg in raw_segments):
-        raise GuidevaultError(
+        raise PathFenceViolationError(
             f"Path fence violation: {field_name} {rel_path!r} contains disallowed traversal."
         )
 
@@ -207,43 +229,97 @@ def validate_review_note_relpath_on_disk(
         try:
             validate_trace_html_relpath(stripped)
         except ValueError as exc:
-            raise GuidevaultError(f"Path fence violation: {exc}") from exc
+            raise PathFenceViolationError(f"Path fence violation: {exc}") from exc
 
     posix = PurePosixPath(stripped)
     _check_no_symlink_components(root_resolved, posix.parts, label=f"{field_name} {rel_path!r}")
     candidate = root_resolved.joinpath(*posix.parts)
-    return ensure_within_vault(root_resolved, candidate)
+    try:
+        return ensure_within_vault(root_resolved, candidate)
+    except GuidevaultError as exc:
+        raise PathFenceViolationError(exc.message) from exc
+
+
+def find_missing_review_note_file_refs(
+    vault_root: Path,
+    frontmatter: ReviewNoteFrontmatter,
+) -> tuple[str, ...]:
+    """Return diagnostic messages for explicit file refs that are missing or non-regular files."""
+    root_resolved = vault_root.resolve()
+    missing: list[str] = []
+
+    if frontmatter.trace_html is not None:
+        target = validate_review_note_relpath_on_disk(
+            root_resolved,
+            frontmatter.trace_html,
+            field_name="trace_html",
+            require_traces_html=True,
+        )
+        if not target.is_file() or target.is_symlink():
+            missing.append(
+                f"Referenced trace_html {frontmatter.trace_html!r} does not exist "
+                "as a regular file."
+            )
+
+    if frontmatter.source_retro is not None and is_path_form_source_retro(frontmatter.source_retro):
+        target = validate_review_note_relpath_on_disk(
+            root_resolved,
+            frontmatter.source_retro,
+            field_name="source_retro",
+            require_traces_html=False,
+        )
+        if not target.is_file() or target.is_symlink():
+            missing.append(
+                f"Referenced source_retro {frontmatter.source_retro!r} does not exist "
+                "as a regular file."
+            )
+
+    return tuple(missing)
 
 
 def validate_minimum_checks(note: ReviewNote) -> None:
     """Enforce minimum check rule: >= 1 Property Invariant (Sec 3) or Dynamic Oracle (Sec 4)."""
     if not note.has_minimum_checks:
         loc = note.relative_path or note.frontmatter.target_card_id
-        raise GuidevaultError(
+        raise ReviewNoteValidationError(
             f"{loc}: Review Note promotion requires >= 1 non-empty Property Invariant "
             "(Section 3) or Dynamic Oracle (Section 4)."
         )
 
 
-def validate_promotion_readiness(note: ReviewNote) -> None:
-    """Enforce Section 2 non-empty General rule and >= 1 check in Section 3 or Section 4."""
+def validate_promotion_readiness(
+    note: ReviewNote,
+    *,
+    vault_root: Path | str | None = None,
+) -> None:
+    """Enforce Section 2 General rule, >= 1 check in Sec 3/4, and existing explicit file refs."""
     loc = note.relative_path or note.frontmatter.target_card_id
     if not note.has_general_rule:
-        raise GuidevaultError(
+        raise ReviewNoteValidationError(
             f"{loc}: Review Note promotion requires a non-empty General rule (Section 2)."
         )
     validate_minimum_checks(note)
+
+    effective_root = Path(vault_root).resolve() if vault_root is not None else note.bound_vault_root
+    if effective_root is not None:
+        missing_refs = find_missing_review_note_file_refs(effective_root, note.frontmatter)
+        if missing_refs:
+            raise ReviewNoteValidationError(f"{loc}: {'; '.join(missing_refs)}")
 
 
 def load_review_note_file(vault_root: Path | str, file_path: Path) -> ReviewNote:
     """Load and strictly validate a single Review Note from inbox/ (path-fenced)."""
     root_resolved = Path(vault_root).resolve()
-    file_resolved = ensure_within_vault(root_resolved, file_path)
+    try:
+        file_resolved = ensure_within_vault(root_resolved, file_path)
+    except GuidevaultError as exc:
+        raise PathFenceViolationError(exc.message) from exc
     rel = file_resolved.relative_to(root_resolved).as_posix()
     _check_no_symlink_components(root_resolved, PurePosixPath(rel).parts, label=rel)
 
     raw_text = file_resolved.read_text(encoding="utf-8")
     note = parse_review_note(raw_text, source_label=rel, relative_path=rel)
+    note.bind_vault_root(root_resolved)
 
     if note.frontmatter.trace_html is not None:
         validate_review_note_relpath_on_disk(
@@ -260,6 +336,11 @@ def load_review_note_file(vault_root: Path | str, file_path: Path) -> ReviewNote
             require_traces_html=False,
         )
 
+    if note.frontmatter.status is GuidanceCardStatus.ACTIVE:
+        missing_refs = find_missing_review_note_file_refs(root_resolved, note.frontmatter)
+        if missing_refs:
+            raise ReviewNoteValidationError(f"{rel}: {'; '.join(missing_refs)}")
+
     return note
 
 
@@ -271,7 +352,7 @@ def load_review_notes(vault_root: Path | str) -> tuple[ReviewNote, ...]:
         return ()
     ensure_within_vault(root_resolved, inbox_dir)
     if inbox_dir.is_symlink():
-        raise GuidevaultError("Path fence violation: inbox/ must not be a symlink.")
+        raise PathFenceViolationError("Path fence violation: inbox/ must not be a symlink.")
     if not inbox_dir.is_dir():
         return ()
 
@@ -413,6 +494,8 @@ def seed_review_note_markdown(
 
 __all__ = [
     "REVIEW_NOTE_HEADINGS",
+    "find_missing_review_note_file_refs",
+    "is_path_form_source_retro",
     "load_review_note_file",
     "load_review_notes",
     "parse_review_note",

@@ -19,7 +19,7 @@ def _write_review_note(
     trace_id: str = "inv_001",
     target_card_id: str = "card_net_revenue",
     status: str = "draft",
-    trace_html: str | None = "state/traces/inv_001.html",
+    trace_html: str | None = None,
     source_retro: str | None = None,
     sec1: str = "Sanitized failure description.\n",
     sec2: str = "Always exclude refunded orders when computing net revenue.\n",
