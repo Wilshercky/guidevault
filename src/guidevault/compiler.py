@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import tempfile
@@ -137,13 +138,19 @@ def try_parse_sweep_profile_block(block: FencedBlock, *, source_label: str) -> S
     if len(block.tokens) > 2 or (len(block.tokens) == 2 and block.tokens[1] != "sweep"):
         return None
 
+    is_explicit_sweep = _is_yaml_tag(block.tokens, "sweep")
     parsed = _safe_load_unique_yaml(block.content, source_label=source_label)
     if not isinstance(parsed, dict):
+        if is_explicit_sweep:
+            raise CompileError(
+                f"{source_label}: yaml sweep block must be a YAML mapping, "
+                f"got {type(parsed).__name__}."
+            )
         return None
     typed = cast(dict[Any, Any], parsed)
     if "sweep_profile" in typed:
         if set(typed.keys()) != {"sweep_profile"}:
-            if len(block.tokens) == 2 and block.tokens[1] == "sweep":
+            if is_explicit_sweep:
                 raise CompileError(
                     f"{source_label}: sweep block has unexpected top-level keys "
                     f"{sorted(str(k) for k in typed)}."
@@ -153,8 +160,11 @@ def try_parse_sweep_profile_block(block: FencedBlock, *, source_label: str) -> S
     elif "slices" in typed and "name" in typed:
         candidate = typed
     else:
-        if len(block.tokens) == 2 and block.tokens[1] == "sweep":
-            raise CompileError(f"{source_label}: invalid Sweep Profile block.")
+        if is_explicit_sweep:
+            raise CompileError(
+                f"{source_label}: invalid yaml sweep block; expected 'name' and 'slices' "
+                "or top-level 'sweep_profile'."
+            )
         return None
 
     try:
@@ -327,9 +337,11 @@ def load_sweep_profile_file(vault_root: Path | str, name: str) -> SweepProfile:
     return profile
 
 
-def _extract_inline_sweep_profiles(note: ReviewNote) -> tuple[SweepProfile, ...]:
+def extract_inline_sweep_profiles(note: ReviewNote) -> tuple[SweepProfile, ...]:
+    """Extract inline Sweep Profiles from Section 3 and Section 4, enforcing unique names."""
     loc = note.relative_path or note.frontmatter.target_card_id
     found: list[SweepProfile] = []
+    seen_names: set[str] = set()
     for label, text in (
         ("Section 3", note.sections.property_invariants.content),
         ("Section 4", note.sections.dynamic_oracle.content),
@@ -337,8 +349,60 @@ def _extract_inline_sweep_profiles(note: ReviewNote) -> tuple[SweepProfile, ...]
         for block in extract_fenced_blocks(text, source_label=f"{loc} {label}"):
             profile = try_parse_sweep_profile_block(block, source_label=f"{loc} {label}")
             if profile is not None:
+                if profile.name in seen_names:
+                    raise CompileError(
+                        f"{loc} {label}: duplicate inline Sweep Profile name {profile.name!r}."
+                    )
+                seen_names.add(profile.name)
                 found.append(profile)
     return tuple(found)
+
+
+def _strict_slice_values_equal(expected: Any, observed: Any) -> bool:
+    """Recursively compare bound slice values with strict bool/int/float and container types."""
+    if isinstance(expected, bool) or isinstance(observed, bool):
+        return type(expected) is type(observed) and expected is observed
+    if isinstance(expected, (int, float)) or isinstance(observed, (int, float)):
+        if type(expected) is not type(observed):
+            return False
+        if isinstance(expected, float) and math.isnan(expected):
+            return isinstance(observed, float) and math.isnan(observed)
+        return bool(expected == observed)
+    if isinstance(expected, Mapping) and isinstance(observed, Mapping):
+        exp_map = cast(Mapping[Any, Any], expected)
+        obs_map = cast(Mapping[Any, Any], observed)
+        if set(exp_map.keys()) != set(obs_map.keys()):
+            return False
+        return all(_strict_slice_values_equal(exp_map[k], obs_map[k]) for k in exp_map)
+    if isinstance(expected, (list, tuple)) and isinstance(observed, (list, tuple)):
+        exp_seq = cast(Sequence[Any], expected)
+        obs_seq = cast(Sequence[Any], observed)
+        if len(exp_seq) != len(obs_seq):
+            return False
+        return all(
+            _strict_slice_values_equal(e_item, o_item)
+            for e_item, o_item in zip(exp_seq, obs_seq, strict=True)
+        )
+    if isinstance(expected, (Mapping, list, tuple)) or isinstance(observed, (Mapping, list, tuple)):
+        return False
+    return type(expected) is type(observed) and bool(expected == observed)
+
+
+def _profile_matches_existing_checks(
+    profile: SweepProfile,
+    existing_checks: ChecksSpec,
+) -> bool:
+    """Verify positive evidence that ``profile`` supplied ``existing_checks.cases``."""
+    if len(profile.slices) != len(existing_checks.cases):
+        return False
+    card_id = existing_checks.card_id
+    for sweep_slice, case in zip(profile.slices, existing_checks.cases, strict=True):
+        expected_eval_id = f"{card_id}__{sweep_slice.slice_id}"
+        if case.slice_id != sweep_slice.slice_id or case.eval_id != expected_eval_id:
+            return False
+        if not _strict_slice_values_equal(sweep_slice.params, case.params):
+            return False
+    return True
 
 
 def load_archived_inline_sweep_profiles(
@@ -347,13 +411,15 @@ def load_archived_inline_sweep_profiles(
     *,
     domain: str,
     target_profile_name: str | None = None,
+    existing_checks: ChecksSpec | None = None,
 ) -> tuple[SweepProfile, ...]:
     """Return the active selected inline Sweep Profile from archived same-domain notes.
 
     Walks ``source_review_notes`` newest-first and fails closed: only returns an inline
     Sweep Profile when the newest archived Review Note that bound a Sweep Profile actually
-    selected that inline definition in ``domain``. Never resurrects unselected or superseded
-    historical inline blocks across profile switches, domain changes, or external bindings.
+    selected that inline definition in ``domain`` AND (when ``existing_checks`` is provided)
+    matches the compiled slice IDs, eval IDs, and strictly typed bound parameters on disk.
+    Never resurrects unselected, shadowed, or superseded historical inline blocks.
     """
     root_resolved = Path(vault_root).resolve()
 
@@ -376,31 +442,31 @@ def load_archived_inline_sweep_profiles(
         if archived_note.frontmatter.domain != domain:
             break
         try:
-            profiles = _extract_inline_sweep_profiles(archived_note)
+            profiles = extract_inline_sweep_profiles(archived_note)
         except CompileError:
             break
 
-        inline_by_name: dict[str, SweepProfile] = {}
-        duplicate_name = False
-        for prof in profiles:
-            if prof.name in inline_by_name:
-                duplicate_name = True
-                break
-            inline_by_name[prof.name] = prof
-        if duplicate_name:
-            break
-
+        inline_by_name = {prof.name: prof for prof in profiles}
         selected = archived_note.frontmatter.sweep_profile
         if selected is not None:
             if selected in inline_by_name and (
                 target_profile_name is None or selected == target_profile_name
             ):
-                return (inline_by_name[selected],)
+                candidate = inline_by_name[selected]
+                if existing_checks is not None and not _profile_matches_existing_checks(
+                    candidate, existing_checks
+                ):
+                    break
+                return (candidate,)
             break
 
         if len(inline_by_name) == 1:
             sole = next(iter(inline_by_name.values()))
             if target_profile_name is None or sole.name == target_profile_name:
+                if existing_checks is not None and not _profile_matches_existing_checks(
+                    sole, existing_checks
+                ):
+                    break
                 return (sole,)
             break
         if len(inline_by_name) > 1:
@@ -420,6 +486,12 @@ def resolve_sweep_profile(
 ) -> SweepProfile:
     """Resolve a non-empty Sweep Profile from world/sweeps/, DomainPack, inline block, or cases."""
     root_resolved = Path(vault_root).resolve()
+
+    seen_inline_names: set[str] = set()
+    for inline in inline_profiles:
+        if inline.name in seen_inline_names:
+            raise CompileError(f"Duplicate inline Sweep Profile name {inline.name!r}.")
+        seen_inline_names.add(inline.name)
 
     if profile_name is not None:
         try:
@@ -872,7 +944,7 @@ def compile_review_note(
                 f"Invalid spec for Dynamic Oracle ({dynamic_oracle.kind}): {exc}"
             ) from exc
 
-    inline_profiles = _extract_inline_sweep_profiles(note)
+    inline_profiles = extract_inline_sweep_profiles(note)
     profile = resolve_sweep_profile(
         root_resolved,
         profile_name=note.frontmatter.sweep_profile,
@@ -1088,6 +1160,7 @@ def compile_card_evalset(
             existing.source_review_notes,
             domain=card.domain,
             target_profile_name=existing.sweep_profile,
+            existing_checks=existing,
         )
         if existing.sweep_profile is not None
         else ()
@@ -1215,6 +1288,7 @@ __all__ = [
     "compile_review_note",
     "expand_prompt_template",
     "extract_fenced_blocks",
+    "extract_inline_sweep_profiles",
     "extract_oracle_placeholders",
     "extract_template_placeholders",
     "list_compiled_card_ids",

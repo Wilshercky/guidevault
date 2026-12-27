@@ -705,3 +705,507 @@ def test_r4_b8_same_name_external_replacement_does_not_fall_back_to_prior_inline
         assert rc == int(EvalExitCode.ERROR)
         assert "COMPILE_ERROR" in err
         assert _snapshot_tree(vault) == before
+
+
+# --- Round-5 B8.1, B8.2, B8.3: Evidence-gated archive reuse, duplicate names, tagged invalid ---
+
+_NO_DENY_INVARIANT = (
+    "```yaml invariants\n"
+    "- id: inv_no_deny\n"
+    "  label: No tiergate deny\n"
+    "  kind: core.no_tiergate_deny\n"
+    "  params: {}\n"
+    "```\n"
+)
+
+
+def _assert_all_fail_closed_preserve_violet(
+    vault: Path,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    tag: str,
+) -> None:
+    before_compile = _snapshot_tree(vault)
+    for argv in (
+        ["compile", "--card", "ivy", "--vault", str(vault)],
+        ["compile", "--all", "--vault", str(vault)],
+    ):
+        rc = cli_main(argv)
+        err = capsys.readouterr().err
+        assert rc == int(EvalExitCode.ERROR)
+        assert "COMPILE_ERROR" in err
+        assert _snapshot_tree(vault) == before_compile
+
+    note_omit = _write_note(
+        vault,
+        f"n3_omit_{tag}",
+        trace_id=f"inv_r5_omit_{tag}",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile=None,
+        sec3=_NO_DENY_INVARIANT,
+    )
+    before_omit = _snapshot_tree(vault)
+    rc_omit = cli_main(
+        ["promote", f"inbox/n3_omit_{tag}.md", "--vault", str(vault), "--by", "alice"]
+    )
+    err_omit = capsys.readouterr().err
+    assert rc_omit == int(EvalExitCode.ERROR)
+    assert "COMPILE_ERROR" in err_omit
+    assert _snapshot_tree(vault) == before_omit
+    note_omit.unlink()
+
+    note_explicit = _write_note(
+        vault,
+        f"n3_explicit_{tag}",
+        trace_id=f"inv_r5_exp_{tag}",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="colors",
+        sec3=_NO_DENY_INVARIANT,
+    )
+    before_exp = _snapshot_tree(vault)
+    rc_exp = cli_main(
+        ["promote", f"inbox/n3_explicit_{tag}.md", "--vault", str(vault), "--by", "alice"]
+    )
+    err_exp = capsys.readouterr().err
+    assert rc_exp == int(EvalExitCode.ERROR)
+    assert "COMPILE_ERROR" in err_exp
+    assert _snapshot_tree(vault) == before_exp
+    note_explicit.unlink()
+
+    checks_final = json.loads((vault / "evalsets" / "ivy.checks.json").read_text(encoding="utf-8"))
+    assert checks_final["cases"][0]["user_prompt"] == "Show ivy shade violet."
+
+
+def test_r5_b8_1_shadowed_inline_block_on_same_note_fails_closed_after_external_deleted(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault = init_vault(tmp_path / "vault_r5_h1")
+
+    # Note 1: inline local (coral)
+    _write_note(
+        vault,
+        "n1_local",
+        trace_id="inv_r5_h1_1",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="local",
+        sec3=_NO_DENY_INVARIANT + "\n" + _inline_sweep_block("local", "local_spring", "coral"),
+    )
+    assert cli_main(["promote", "inbox/n1_local.md", "--vault", str(vault), "--by", "alice"]) == (
+        int(EvalExitCode.PASS)
+    )
+    capsys.readouterr()
+
+    # External world/sweeps/colors.yaml (violet) shadows inline colors (gold) on Note 2
+    sweeps_dir = vault / "world" / "sweeps"
+    sweeps_dir.mkdir(parents=True, exist_ok=True)
+    colors_yaml = sweeps_dir / "colors.yaml"
+    colors_yaml.write_text(
+        "name: colors\nslices:\n  - slice_id: colors_spring\n    params:\n      shade: violet\n",
+        encoding="utf-8",
+    )
+    _write_note(
+        vault,
+        "n2_shadowed",
+        trace_id="inv_r5_h1_2",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="colors",
+        sec3=_NO_DENY_INVARIANT + "\n" + _inline_sweep_block("colors", "colors_spring", "gold"),
+    )
+    assert cli_main(
+        ["promote", "inbox/n2_shadowed.md", "--vault", str(vault), "--by", "alice"]
+    ) == (int(EvalExitCode.PASS))
+    capsys.readouterr()
+    assert [c.user_prompt for c in load_checks_spec(vault, "ivy").cases] == [
+        "Show ivy shade violet."
+    ]
+
+    colors_yaml.unlink()
+    _assert_all_fail_closed_preserve_violet(vault, capsys, tag="h1")
+
+
+def test_r5_b8_1_omitted_selector_switched_to_external_fails_closed_after_external_deleted(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault = init_vault(tmp_path / "vault_r5_h2")
+
+    # Note 1: selects inline colors (gold)
+    _write_note(
+        vault,
+        "n1_colors",
+        trace_id="inv_r5_h2_1",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="colors",
+        sec3=_NO_DENY_INVARIANT + "\n" + _inline_sweep_block("colors", "colors_spring", "gold"),
+    )
+    assert cli_main(["promote", "inbox/n1_colors.md", "--vault", str(vault), "--by", "alice"]) == (
+        int(EvalExitCode.PASS)
+    )
+    capsys.readouterr()
+
+    # External world/sweeps/colors.yaml (violet) created; Note 2 omits selector and inline blocks
+    sweeps_dir = vault / "world" / "sweeps"
+    sweeps_dir.mkdir(parents=True, exist_ok=True)
+    colors_yaml = sweeps_dir / "colors.yaml"
+    colors_yaml.write_text(
+        "name: colors\nslices:\n  - slice_id: colors_spring\n    params:\n      shade: violet\n",
+        encoding="utf-8",
+    )
+    _write_note(
+        vault,
+        "n2_omitted",
+        trace_id="inv_r5_h2_2",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile=None,
+        sec3=_NO_DENY_INVARIANT,
+    )
+    assert cli_main(["promote", "inbox/n2_omitted.md", "--vault", str(vault), "--by", "alice"]) == (
+        int(EvalExitCode.PASS)
+    )
+    capsys.readouterr()
+    assert [c.user_prompt for c in load_checks_spec(vault, "ivy").cases] == [
+        "Show ivy shade violet."
+    ]
+
+    colors_yaml.unlink()
+    _assert_all_fail_closed_preserve_violet(vault, capsys, tag="h2")
+
+
+def test_r5_b8_1_shadowed_note_does_not_fall_through_and_enforces_strict_param_types(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Part A: No-fallthrough from Note 2 (shadowed gold) to Note 1 (matching violet)
+    vault = init_vault(tmp_path / "vault_r5_nofall")
+    _write_note(
+        vault,
+        "n1_violet_inline",
+        trace_id="inv_r5_nf1",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="colors",
+        sec3=_NO_DENY_INVARIANT + "\n" + _inline_sweep_block("colors", "colors_spring", "violet"),
+    )
+    assert cli_main(
+        ["promote", "inbox/n1_violet_inline.md", "--vault", str(vault), "--by", "alice"]
+    ) == int(EvalExitCode.PASS)
+    capsys.readouterr()
+
+    sweeps_dir = vault / "world" / "sweeps"
+    sweeps_dir.mkdir(parents=True, exist_ok=True)
+    colors_yaml = sweeps_dir / "colors.yaml"
+    colors_yaml.write_text(
+        "name: colors\nslices:\n  - slice_id: colors_spring\n    params:\n      shade: violet\n",
+        encoding="utf-8",
+    )
+    _write_note(
+        vault,
+        "n2_shadow_gold",
+        trace_id="inv_r5_nf2",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="colors",
+        sec3=_NO_DENY_INVARIANT + "\n" + _inline_sweep_block("colors", "colors_spring", "gold"),
+    )
+    assert cli_main(
+        ["promote", "inbox/n2_shadow_gold.md", "--vault", str(vault), "--by", "alice"]
+    ) == int(EvalExitCode.PASS)
+    capsys.readouterr()
+
+    colors_yaml.unlink()
+    _assert_all_fail_closed_preserve_violet(vault, capsys, tag="nofall")
+
+    # Part B: Recursive type-sensitive param check (bool vs int and int vs float)
+    vault_t = init_vault(tmp_path / "vault_r5_types")
+    sweeps_t = vault_t / "world" / "sweeps"
+    sweeps_t.mkdir(parents=True, exist_ok=True)
+    typed_yaml = sweeps_t / "colors.yaml"
+    typed_yaml.write_text(
+        "name: colors\n"
+        "slices:\n"
+        "  - slice_id: colors_spring\n"
+        "    params:\n"
+        "      shade: violet\n"
+        "      nested:\n"
+        "        flags: [true]\n"
+        "        ratio: 1.0\n",
+        encoding="utf-8",
+    )
+    shadowed_typed_inline = (
+        "```yaml sweep\n"
+        "name: colors\n"
+        "slices:\n"
+        "  - slice_id: colors_spring\n"
+        "    params:\n"
+        "      shade: violet\n"
+        "      nested:\n"
+        "        flags: [1]\n"
+        "        ratio: 1\n"
+        "```\n"
+    )
+    _write_note(
+        vault_t,
+        "n1_typed_shadow",
+        trace_id="inv_r5_ts1",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="colors",
+        sec3=_NO_DENY_INVARIANT + "\n" + shadowed_typed_inline,
+    )
+    assert cli_main(
+        ["promote", "inbox/n1_typed_shadow.md", "--vault", str(vault_t), "--by", "alice"]
+    ) == int(EvalExitCode.PASS)
+    capsys.readouterr()
+    typed_yaml.unlink()
+    _assert_all_fail_closed_preserve_violet(vault_t, capsys, tag="typed")
+
+
+def test_r5_b8_2_duplicate_inline_sweep_names_rejected_on_dry_run_and_promote(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault = init_vault(tmp_path / "vault_r5_dup")
+    sec3_dup = (
+        _NO_DENY_INVARIANT
+        + "\n"
+        + _inline_sweep_block("local", "local_coral", "coral")
+        + "\n"
+        + _inline_sweep_block("local", "local_pink", "pink")
+    )
+    _write_note(
+        vault,
+        "n1_dup_local",
+        trace_id="inv_r5_dup1",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="local",
+        sec3=sec3_dup,
+    )
+    before = _snapshot_tree(vault)
+
+    rc_dry = cli_main(["compile", "inbox/n1_dup_local.md", "--dry-run", "--vault", str(vault)])
+    err_dry = capsys.readouterr().err
+    assert rc_dry == int(EvalExitCode.ERROR)
+    assert "COMPILE_ERROR" in err_dry
+    assert _snapshot_tree(vault) == before
+
+    rc_prom = cli_main(["promote", "inbox/n1_dup_local.md", "--vault", str(vault), "--by", "alice"])
+    err_prom = capsys.readouterr().err
+    assert rc_prom == int(EvalExitCode.ERROR)
+    assert "COMPILE_ERROR" in err_prom
+    assert _snapshot_tree(vault) == before
+    assert load_approvals(vault) == ()
+
+
+@pytest.mark.parametrize(
+    ("case_name", "bad_sweep_yaml"),
+    [
+        ("list_non_mapping", "```yaml sweep\n- invalid\n```\n"),
+        ("missing_required_keys", "```yaml sweep\nfoo: bar\n```\n"),
+        ("empty_null", "```yaml sweep\n\n```\n"),
+    ],
+)
+def test_r5_b8_3_incoming_explicitly_tagged_invalid_yaml_sweep_fails_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    case_name: str,
+    bad_sweep_yaml: str,
+) -> None:
+    vault = init_vault(tmp_path / f"vault_r5_bad_{case_name}")
+    _write_note(
+        vault,
+        "n1_bad_sweep",
+        trace_id=f"inv_r5_bad_{case_name}",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Describe ivy.",
+        sweep_profile=None,
+        sec3=_NO_DENY_INVARIANT + "\n" + bad_sweep_yaml,
+    )
+    before = _snapshot_tree(vault)
+
+    rc_dry = cli_main(["compile", "inbox/n1_bad_sweep.md", "--dry-run", "--vault", str(vault)])
+    err_dry = capsys.readouterr().err
+    assert rc_dry == int(EvalExitCode.ERROR)
+    assert "COMPILE_ERROR" in err_dry
+    assert _snapshot_tree(vault) == before
+
+    rc_prom = cli_main(["promote", "inbox/n1_bad_sweep.md", "--vault", str(vault), "--by", "alice"])
+    err_prom = capsys.readouterr().err
+    assert rc_prom == int(EvalExitCode.ERROR)
+    assert "COMPILE_ERROR" in err_prom
+    assert _snapshot_tree(vault) == before
+    assert load_approvals(vault) == ()
+
+
+def test_r5_b8_3_archived_invalid_tagged_yaml_sweep_stops_walk_and_untagged_ignored(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Part A: Archived selector-free Note 2 with `yaml sweep` `- invalid` above Note 1 (coral)
+    vault_a = init_vault(tmp_path / "vault_r5_arch_a")
+    _write_note(
+        vault_a,
+        "n1_coral",
+        trace_id="inv_r5_aa1",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="local",
+        sec3=_NO_DENY_INVARIANT + "\n" + _inline_sweep_block("local", "local_spring", "coral"),
+    )
+    assert cli_main(["promote", "inbox/n1_coral.md", "--vault", str(vault_a), "--by", "alice"]) == (
+        int(EvalExitCode.PASS)
+    )
+    capsys.readouterr()
+
+    _write_note(
+        vault_a,
+        "n2_amend",
+        trace_id="inv_r5_aa2",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile=None,
+        sec3=_NO_DENY_INVARIANT,
+    )
+    assert cli_main(["promote", "inbox/n2_amend.md", "--vault", str(vault_a), "--by", "alice"]) == (
+        int(EvalExitCode.PASS)
+    )
+    capsys.readouterr()
+
+    # Inject explicitly tagged non-mapping `yaml sweep` into archived selector-free Note 2
+    archived_n2 = vault_a / "inbox" / "processed" / "n2_amend.md"
+    archived_n2.write_text(
+        archived_n2.read_text(encoding="utf-8").replace(
+            "## 4. Optional reference formula",
+            "```yaml sweep\n- invalid\n```\n\n## 4. Optional reference formula",
+        ),
+        encoding="utf-8",
+    )
+
+    before_a = _snapshot_tree(vault_a)
+    for argv in (
+        ["compile", "--card", "ivy", "--vault", str(vault_a)],
+        ["compile", "--all", "--vault", str(vault_a)],
+    ):
+        rc = cli_main(argv)
+        err = capsys.readouterr().err
+        assert rc == int(EvalExitCode.ERROR)
+        assert "COMPILE_ERROR" in err
+        assert _snapshot_tree(vault_a) == before_a
+
+    _write_note(
+        vault_a,
+        "n3_omit",
+        trace_id="inv_r5_aa3",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile=None,
+        sec3=_NO_DENY_INVARIANT,
+    )
+    before_a_prom = _snapshot_tree(vault_a)
+    rc_a_prom = cli_main(["promote", "inbox/n3_omit.md", "--vault", str(vault_a), "--by", "alice"])
+    err_a_prom = capsys.readouterr().err
+    assert rc_a_prom == int(EvalExitCode.ERROR)
+    assert "COMPILE_ERROR" in err_a_prom
+    assert _snapshot_tree(vault_a) == before_a_prom
+
+    # Part B: Variant replacing an archived `pink` binding with invalid tagged `yaml sweep`
+    vault_b2 = init_vault(tmp_path / "vault_r5_arch_b2")
+    _write_note(
+        vault_b2,
+        "n1_coral",
+        trace_id="inv_r5_ab2_1",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="local",
+        sec3=_NO_DENY_INVARIANT + "\n" + _inline_sweep_block("local", "local_spring", "coral"),
+    )
+    assert cli_main(
+        ["promote", "inbox/n1_coral.md", "--vault", str(vault_b2), "--by", "alice"]
+    ) == (int(EvalExitCode.PASS))
+    capsys.readouterr()
+    _write_note(
+        vault_b2,
+        "n2_pink",
+        trace_id="inv_r5_ab2_2",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="local",
+        sec3=_NO_DENY_INVARIANT + "\n" + _inline_sweep_block("local", "local_spring", "pink"),
+    )
+    assert cli_main(["promote", "inbox/n2_pink.md", "--vault", str(vault_b2), "--by", "alice"]) == (
+        int(EvalExitCode.PASS)
+    )
+    capsys.readouterr()
+    archived_pink = vault_b2 / "inbox" / "processed" / "n2_pink.md"
+    archived_pink.write_text(
+        archived_pink.read_text(encoding="utf-8")
+        .replace("sweep_profile: local\n", "")
+        .replace(
+            _inline_sweep_block("local", "local_spring", "pink"), "```yaml sweep\n- invalid\n```\n"
+        ),
+        encoding="utf-8",
+    )
+    before_b2 = _snapshot_tree(vault_b2)
+    for argv in (
+        ["compile", "--card", "ivy", "--vault", str(vault_b2)],
+        ["compile", "--all", "--vault", str(vault_b2)],
+    ):
+        rc = cli_main(argv)
+        err = capsys.readouterr().err
+        assert rc == int(EvalExitCode.ERROR)
+        assert "COMPILE_ERROR" in err
+        assert _snapshot_tree(vault_b2) == before_b2
+
+    # Part C: Untagged non-sweep `yaml` fences (list and unrelated mapping) continue to be ignored
+    vault_c = init_vault(tmp_path / "vault_r5_untagged")
+    sec3_untagged = (
+        _NO_DENY_INVARIANT
+        + "\n```yaml\n- informative_note_item\n```\n\n```yaml\nfoo: bar\n```\n\n"
+        + _inline_sweep_block("local", "local_spring", "coral")
+    )
+    _write_note(
+        vault_c,
+        "n1_untagged",
+        trace_id="inv_r5_uc1",
+        target_card_id="ivy",
+        domain="orchard",
+        prompt_template="Show ivy shade {{shade}}.",
+        sweep_profile="local",
+        sec3=sec3_untagged,
+    )
+    assert cli_main(
+        ["compile", "inbox/n1_untagged.md", "--dry-run", "--vault", str(vault_c)]
+    ) == int(EvalExitCode.PASS)
+    capsys.readouterr()
+    assert cli_main(
+        ["promote", "inbox/n1_untagged.md", "--vault", str(vault_c), "--by", "alice"]
+    ) == int(EvalExitCode.PASS)
+    capsys.readouterr()
+    assert cli_main(["compile", "--card", "ivy", "--vault", str(vault_c)]) == int(EvalExitCode.PASS)
+    capsys.readouterr()
+    assert [c.user_prompt for c in load_checks_spec(vault_c, "ivy").cases] == [
+        "Show ivy shade coral."
+    ]

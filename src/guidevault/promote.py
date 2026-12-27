@@ -18,13 +18,12 @@ from guidevault.compiler import (
     AUTO_GUIDANCE_INVARIANT_ID,
     atomic_write_text,
     build_compiled_artifacts,
-    extract_fenced_blocks,
+    extract_inline_sweep_profiles,
     load_archived_inline_sweep_profiles,
     load_checks_spec,
     parse_review_note_invariants,
     parse_review_note_oracle,
     resolve_sweep_profile,
-    try_parse_sweep_profile_block,
 )
 from guidevault.errors import (
     GuidevaultError,
@@ -248,20 +247,6 @@ def _resolve_unprocessed_inbox_note(vault_root: Path, note_path: Path | str) -> 
     return resolved
 
 
-def _extract_inline_sweeps(note: ReviewNote) -> tuple[SweepProfile, ...]:
-    loc = note.relative_path or note.frontmatter.target_card_id
-    found: list[SweepProfile] = []
-    for label, text in (
-        ("Section 3", note.sections.property_invariants.content),
-        ("Section 4", note.sections.dynamic_oracle.content),
-    ):
-        for block in extract_fenced_blocks(text, source_label=f"{loc} {label}"):
-            profile = try_parse_sweep_profile_block(block, source_label=f"{loc} {label}")
-            if profile is not None:
-                found.append(profile)
-    return tuple(found)
-
-
 def _derive_unique_retro_id(
     vault_root: Path,
     trace_id: str,
@@ -466,7 +451,7 @@ def promote_review_note(
         )
 
     # 6. Resolve Sweep Profile & verify all placeholders across prompt_template and oracle
-    inline_sweeps = _extract_inline_sweeps(review_note)
+    inline_sweeps = extract_inline_sweep_profiles(review_note)
     same_domain = existing_checks is not None and fm.domain == existing_checks.domain
     inherited_sweep_name = (
         existing_checks.sweep_profile
@@ -496,6 +481,7 @@ def promote_review_note(
             existing_checks.source_review_notes,
             domain=fm.domain,
             target_profile_name=effective_sweep_name,
+            existing_checks=existing_checks,
         )
     effective_inline_profiles = archived_inline_sweeps if archived_inline_sweeps else inline_sweeps
     profile = resolve_sweep_profile(
