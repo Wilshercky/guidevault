@@ -13,7 +13,18 @@ from typing import Any, cast
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from guidevault.errors import GuidevaultError, TamperOrUnapprovedError
+from guidevault.compiler import (
+    extract_fenced_blocks,
+    parse_review_note_invariants,
+    parse_review_note_oracle,
+)
+from guidevault.errors import (
+    CompileError,
+    GuidevaultError,
+    TamperOrUnapprovedError,
+    UnknownCheckKindError,
+)
+from guidevault.invariants import get_core_invariant_checker
 from guidevault.models import (
     ApprovalAction,
     ChecksSpec,
@@ -938,6 +949,55 @@ def lint_vault(
                     typed_evalset = cast(dict[Any, Any], raw_evalset)
                     if typed_evalset.get("eval_set_id") != checks_spec.eval_set_id:
                         raise ValueError("eval_set_id mismatch with checks.json.")
+                    raw_cases = typed_evalset.get("eval_cases")
+                    if not isinstance(raw_cases, list):
+                        raise ValueError("evalset.json 'eval_cases' must be a list.")
+                    eval_cases_list = cast(list[Any], raw_cases)
+                    if len(eval_cases_list) != len(checks_spec.cases):
+                        raise ValueError(
+                            f"eval_cases count ({len(eval_cases_list)}) differs from "
+                            f"checks.json cases ({len(checks_spec.cases)})."
+                        )
+                    for ec_item, chk_case in zip(
+                        eval_cases_list,
+                        checks_spec.cases,
+                        strict=True,
+                    ):
+                        if not isinstance(ec_item, dict):
+                            raise ValueError("eval_cases entries must be JSON objects.")
+                        ec_dict = cast(dict[Any, Any], ec_item)
+                        if ec_dict.get("eval_id") != chk_case.eval_id:
+                            raise ValueError(
+                                f"eval_id mismatch: evalset has {ec_dict.get('eval_id')!r}, "
+                                f"checks.json has {chk_case.eval_id!r}."
+                            )
+                        conv = ec_dict.get("conversation")
+                        if not isinstance(conv, list) or not conv or not isinstance(conv[0], dict):
+                            raise ValueError(
+                                f"eval_case {chk_case.eval_id!r} missing conversation[0]."
+                            )
+                        conv0 = cast(dict[Any, Any], conv[0])
+                        uc = conv0.get("user_content")
+                        if not isinstance(uc, dict):
+                            raise ValueError(
+                                f"eval_case {chk_case.eval_id!r} missing user_content."
+                            )
+                        uc_dict = cast(dict[Any, Any], uc)
+                        uc_parts = uc_dict.get("parts")
+                        if (
+                            not isinstance(uc_parts, list)
+                            or not uc_parts
+                            or not isinstance(uc_parts[0], dict)
+                        ):
+                            raise ValueError(
+                                f"eval_case {chk_case.eval_id!r} missing user_content.parts[0]."
+                            )
+                        uc_part0 = cast(dict[Any, Any], uc_parts[0])
+                        if uc_part0.get("text") != chk_case.user_prompt:
+                            raise ValueError(
+                                f"Expanded user prompt drift for eval_id {chk_case.eval_id!r} "
+                                "between evalset.json and checks.json."
+                            )
                 except (json.JSONDecodeError, ValueError) as exc:
                     violations.append(
                         LintViolation(
@@ -1100,6 +1160,28 @@ def lint_vault(
                         ),
                     )
                 )
+
+            # N3: Validate explicitly tagged `yaml invariants` / `yaml oracle` blocks if present
+            structured_diags = _lint_explicit_structured_blocks(note)
+            for diag_msg in structured_diags:
+                if rn_fm.status is GuidanceCardStatus.ACTIVE:
+                    violations.append(
+                        LintViolation(
+                            guard="schema_and_ids",
+                            path=rel,
+                            message=diag_msg,
+                            severity=LintSeverity.ERROR,
+                        )
+                    )
+                else:
+                    warnings.append(
+                        LintViolation(
+                            guard="schema_and_ids",
+                            path=rel,
+                            message=diag_msg,
+                            severity=LintSeverity.WARNING,
+                        )
+                    )
             parsed_review_notes.append(note)
             continue
 
@@ -1302,22 +1384,36 @@ def lint_vault(
                     )
                 )
             else:
+                has_self_guidance = False
                 for inv in checks_spec.property_invariants:
                     if (
                         inv.kind == "core.guidance_injected"
                         and inv.params.get("card_id") == checks_spec.card_id
-                        and inv.params.get("spec_hash") not in (None, latest.spec_hash)
                     ):
-                        violations.append(
-                            LintViolation(
-                                guard="approval_integrity",
-                                path=checks_rel,
-                                message=(
-                                    f"STALE_EVAL_SPEC: invariant {inv.id!r} pins stale spec_hash."
-                                ),
+                        has_self_guidance = True
+                        if inv.params.get("spec_hash") != latest.spec_hash:
+                            violations.append(
+                                LintViolation(
+                                    guard="approval_integrity",
+                                    path=checks_rel,
+                                    message=(
+                                        f"STALE_EVAL_SPEC: invariant {inv.id!r} "
+                                        "pins stale spec_hash."
+                                    ),
+                                )
                             )
+                            break
+                if not has_self_guidance:
+                    violations.append(
+                        LintViolation(
+                            guard="approval_integrity",
+                            path=checks_rel,
+                            message=(
+                                "STALE_EVAL_SPEC: checks.json is missing required self-card "
+                                "'core.guidance_injected' invariant."
+                            ),
                         )
-                        break
+                    )
 
     # Guard 4: Parametric rule scanner (guidance/ cards + split severity on inbox/ Review Notes)
     for card in sorted(parsed_cards, key=lambda c: c.id):
@@ -1338,6 +1434,63 @@ def lint_vault(
         sorted(warnings, key=lambda v: (v.guard, v.path, v.line or 0, v.message))
     )
     return LintReport(violations=ordered_violations, warnings=ordered_warnings)
+
+
+def _lint_explicit_structured_blocks(note: ReviewNote) -> list[str]:
+    """Surface parse or unknown core.* kind errors on explicitly tagged invariants/oracle blocks."""
+    diags: list[str] = []
+    loc = note.relative_path or note.frontmatter.target_card_id
+
+    sec3_has_tagged = False
+    try:
+        sec3_blocks = extract_fenced_blocks(
+            note.sections.property_invariants.content,
+            source_label=f"{loc} Section 3",
+        )
+        sec3_has_tagged = any(
+            len(b.tokens) == 2 and b.tokens[0] in {"yaml", "yml"} and b.tokens[1] == "invariants"
+            for b in sec3_blocks
+        )
+    except CompileError as exc:
+        if "invariants" in note.sections.property_invariants.content.lower():
+            diags.append(exc.message)
+
+    if sec3_has_tagged:
+        try:
+            invariants = parse_review_note_invariants(note)
+        except CompileError as exc:
+            diags.append(exc.message)
+        else:
+            for inv in invariants:
+                if not inv.kind.startswith("core."):
+                    continue
+                try:
+                    checker = get_core_invariant_checker(inv.kind)
+                    checker.validate_params(inv.params)
+                except (UnknownCheckKindError, ValidationError) as exc:
+                    diags.append(f"Invalid Section 3 invariant {inv.id!r} ({inv.kind}): {exc}")
+
+    sec4_has_tagged = False
+    try:
+        sec4_blocks = extract_fenced_blocks(
+            note.sections.dynamic_oracle.content,
+            source_label=f"{loc} Section 4",
+        )
+        sec4_has_tagged = any(
+            len(b.tokens) == 2 and b.tokens[0] in {"yaml", "yml"} and b.tokens[1] == "oracle"
+            for b in sec4_blocks
+        )
+    except CompileError as exc:
+        if "oracle" in note.sections.dynamic_oracle.content.lower():
+            diags.append(exc.message)
+
+    if sec4_has_tagged:
+        try:
+            parse_review_note_oracle(note)
+        except CompileError as exc:
+            diags.append(exc.message)
+
+    return diags
 
 
 scan_parametric_text = _scan_parametric_text

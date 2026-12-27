@@ -174,6 +174,7 @@ class DomainPackRegistry:
         if kind.startswith("core."):
             return get_core_invariant_checker(kind)
 
+        owning_pack: DomainPack | None = None
         if domain is not None:
             owning_pack = self._find_pack_for_domain(domain)
             if owning_pack is not None:
@@ -181,13 +182,27 @@ class DomainPackRegistry:
                 if checker is not None:
                     return checker
 
-        kind_prefix = kind.split(".", maxsplit=1)[0]
+        kind_prefix = kind.split(".", maxsplit=1)[0] if "." in kind else ""
+        prefix_pack: DomainPack | None = None
         if kind_prefix and kind_prefix != domain:
             prefix_pack = self._find_pack_for_domain(kind_prefix)
             if prefix_pack is not None:
                 checker = prefix_pack.invariant_checkers.get(kind)
                 if checker is not None:
                     return checker
+
+        matched_pack = owning_pack if owning_pack is not None else prefix_pack
+        if matched_pack is not None:
+            raise UnknownCheckKindError(
+                f"Unknown Property Invariant kind {kind!r} in domain pack {matched_pack.name!r}."
+            )
+
+        if domain is not None or kind_prefix:
+            target_label = kind_prefix or domain
+            raise MissingDomainPackError(
+                f"No Domain Pack is installed or registered for {target_label!r} "
+                f"(required for Property Invariant {kind!r})."
+            )
 
         return self.get_invariant_checker(kind)
 
@@ -226,41 +241,45 @@ class DomainPackRegistry:
         *,
         domain: str | None = None,
     ) -> DynamicOracleRunner:
-        """Resolve a Dynamic Oracle runner by owning Domain Pack, failing closed."""
-        owning_pack: DomainPack | None = None
+        """Resolve a Dynamic Oracle runner strictly via the owning Domain Pack."""
         if domain is not None:
             owning_pack = self._find_pack_for_domain(domain)
-            if owning_pack is not None:
-                runner = owning_pack.oracle_runners.get(kind)
-                if runner is not None:
-                    return runner
-                raise UnknownCheckKindError(
-                    f"Unknown Dynamic Oracle kind {kind!r} in domain pack {owning_pack.name!r}."
+            if owning_pack is None:
+                raise MissingDomainPackError(
+                    f"No Domain Pack is installed or registered for domain {domain!r} "
+                    f"(required to validate Dynamic Oracle {kind!r})."
                 )
-
-        kind_prefix = kind.split(".", maxsplit=1)[0]
-        if kind_prefix and kind_prefix != domain:
-            prefix_pack = self._find_pack_for_domain(kind_prefix)
-            if prefix_pack is not None:
-                runner = prefix_pack.oracle_runners.get(kind)
-                if runner is not None:
-                    return runner
-                raise UnknownCheckKindError(
-                    f"Unknown Dynamic Oracle kind {kind!r} in domain pack {prefix_pack.name!r}."
-                )
-
-        self._load_all_available()
-        for pack in self._packs.values():
-            runner = pack.oracle_runners.get(kind)
+            runner = owning_pack.oracle_runners.get(kind)
             if runner is not None:
                 return runner
-
-        if domain is not None and domain != "core":
-            raise MissingDomainPackError(
-                f"No Domain Pack is installed or registered for domain {domain!r} "
-                f"(required to validate Dynamic Oracle {kind!r})."
+            raise UnknownCheckKindError(
+                f"Unknown Dynamic Oracle kind {kind!r} in domain pack {owning_pack.name!r}."
             )
-        raise UnknownCheckKindError(f"Unknown Dynamic Oracle kind {kind!r}.")
+
+        return self.get_oracle_runner(kind)
+
+    def resolve_sweep_profile(
+        self,
+        name: str,
+        *,
+        domain: str | None = None,
+    ) -> SweepProfile:
+        """Resolve a Sweep Profile strictly by owning domain pack (no registration-order drift)."""
+        if domain is not None:
+            owning_pack = self._find_pack_for_domain(domain)
+            if owning_pack is None:
+                raise GuidevaultError(
+                    f"No Domain Pack registered for domain {domain!r} providing "
+                    f"Sweep Profile {name!r}."
+                )
+            profile = owning_pack.sweep_profiles.get(name)
+            if profile is None:
+                raise GuidevaultError(
+                    f"Unknown Sweep Profile {name!r} in domain pack {owning_pack.name!r}."
+                )
+            return profile
+
+        return self.get_sweep_profile(name)
 
     def get_sweep_profile(
         self,
@@ -268,7 +287,7 @@ class DomainPackRegistry:
         *,
         pack_name: str | None = None,
     ) -> SweepProfile:
-        """Resolve a named Sweep Profile or fail closed."""
+        """Resolve a named Sweep Profile or fail closed (rejecting cross-pack ambiguity)."""
         if pack_name is not None:
             pack = self.get_pack(pack_name)
             profile = pack.sweep_profiles.get(name)
@@ -278,16 +297,20 @@ class DomainPackRegistry:
                 )
             return profile
 
-        for pack in self._packs.values():
-            profile = pack.sweep_profiles.get(name)
-            if profile is not None:
-                return profile
-
         self._load_all_available()
-        for pack in self._packs.values():
-            profile = pack.sweep_profiles.get(name)
-            if profile is not None:
-                return profile
+        matches: list[tuple[str, SweepProfile]] = [
+            (pname, pack.sweep_profiles[name])
+            for pname, pack in sorted(self._packs.items())
+            if name in pack.sweep_profiles
+        ]
+        if len(matches) == 1:
+            return matches[0][1]
+        if len(matches) > 1:
+            pack_names = [pname for pname, _ in matches]
+            raise GuidevaultError(
+                f"Ambiguous Sweep Profile {name!r} defined in multiple Domain Packs: "
+                f"{pack_names}; specify owning domain or pack_name."
+            )
 
         raise GuidevaultError(f"Unknown Sweep Profile {name!r}.")
 

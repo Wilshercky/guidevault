@@ -182,7 +182,12 @@ def _load_adk_app(app_spec: str) -> Any:
         raise EvalRuntimeError(f"Unable to load ADK app {app_spec!r}: {exc}") from exc
 
     if callable(obj):
-        obj = obj()
+        try:
+            obj = obj()
+        except GuidevaultError:
+            raise
+        except Exception as exc:
+            raise EvalRuntimeError(f"ADK app factory {app_spec!r} failed: {exc}") from exc
 
     from google.adk.apps import App
 
@@ -227,50 +232,57 @@ async def _run_adk_app_cases_async(
             final_texts: list[str] = []
             last_inv_id = f"{case.eval_id}__1"
 
-            async for event in runner.run_async(
-                user_id=user_id,
-                session_id=session_id,
-                new_message=types.Content(
-                    role="user",
-                    parts=[types.Part.from_text(text=case.user_prompt)],
-                ),
-            ):
-                ev_inv_id = getattr(event, "invocation_id", None)
-                if isinstance(ev_inv_id, str) and ev_inv_id:
-                    last_inv_id = ev_inv_id
+            try:
+                async for event in runner.run_async(
+                    user_id=user_id,
+                    session_id=session_id,
+                    new_message=types.Content(
+                        role="user",
+                        parts=[types.Part.from_text(text=case.user_prompt)],
+                    ),
+                ):
+                    ev_inv_id = getattr(event, "invocation_id", None)
+                    if isinstance(ev_inv_id, str) and ev_inv_id:
+                        last_inv_id = ev_inv_id
 
-                content = getattr(event, "content", None)
-                parts = getattr(content, "parts", None) if content is not None else None
-                text_parts: list[str] = []
-                if parts:
-                    for part in parts:
-                        text = getattr(part, "text", None)
-                        if isinstance(text, str) and text:
-                            text_parts.append(sanitize_trace_text(text))
-                        fn_call = getattr(part, "function_call", None)
-                        if fn_call is not None:
-                            tool_calls.append(
-                                {
-                                    "name": str(getattr(fn_call, "name", "")),
-                                    "args": sanitize_trace_value(
-                                        getattr(fn_call, "args", None) or {}
-                                    ),
-                                }
-                            )
-                        fn_resp = getattr(part, "function_response", None)
-                        if fn_resp is not None:
-                            tool_responses.append(
-                                {
-                                    "name": str(getattr(fn_resp, "name", "")),
-                                    "response": sanitize_trace_value(
-                                        getattr(fn_resp, "response", None) or {}
-                                    ),
-                                }
-                            )
+                    content = getattr(event, "content", None)
+                    parts = getattr(content, "parts", None) if content is not None else None
+                    text_parts: list[str] = []
+                    if parts:
+                        for part in parts:
+                            text = getattr(part, "text", None)
+                            if isinstance(text, str) and text:
+                                text_parts.append(sanitize_trace_text(text))
+                            fn_call = getattr(part, "function_call", None)
+                            if fn_call is not None:
+                                tool_calls.append(
+                                    {
+                                        "name": str(getattr(fn_call, "name", "")),
+                                        "args": sanitize_trace_value(
+                                            getattr(fn_call, "args", None) or {}
+                                        ),
+                                    }
+                                )
+                            fn_resp = getattr(part, "function_response", None)
+                            if fn_resp is not None:
+                                tool_responses.append(
+                                    {
+                                        "name": str(getattr(fn_resp, "name", "")),
+                                        "response": sanitize_trace_value(
+                                            getattr(fn_resp, "response", None) or {}
+                                        ),
+                                    }
+                                )
 
-                is_final_fn = getattr(event, "is_final_response", None)
-                if callable(is_final_fn) and bool(is_final_fn()) and text_parts:
-                    final_texts.append("\n".join(text_parts))
+                    is_final_fn = getattr(event, "is_final_response", None)
+                    if callable(is_final_fn) and bool(is_final_fn()) and text_parts:
+                        final_texts.append("\n".join(text_parts))
+            except (GuidevaultError, asyncio.CancelledError):
+                raise
+            except Exception as exc:
+                raise EvalRuntimeError(
+                    f"ADK Runner execution failed for eval_id {case.eval_id!r}: {exc}"
+                ) from exc
 
             # Explicitly observe session.state after execution (honest tri-state)
             session = await session_service.get_session(
@@ -462,7 +474,7 @@ class CheckEvaluator:
         *,
         pack_options: Mapping[str, Any] | None = None,
     ) -> tuple[CheckResult, ...]:
-        """Evaluate all compiled slice cases for a ChecksSpec (fail closed on missing cases)."""
+        """Evaluate all compiled slice cases for a ChecksSpec (fail closed)."""
         all_results: list[CheckResult] = []
         for case in checks.cases:
             record = records_by_eval_id.get(case.eval_id)
@@ -470,10 +482,86 @@ class CheckEvaluator:
                 raise EvalRuntimeError(
                     f"Missing execution record for compiled eval_id {case.eval_id!r}."
                 )
-            if not record.params and case.params:
-                record = record.model_copy(update={"params": dict(case.params)})
-            all_results.extend(self.evaluate_case(checks, record, pack_options=pack_options))
+            if record.params:
+                _validate_replay_params_match(
+                    eval_id=case.eval_id,
+                    expected=case.params,
+                    observed=record.params,
+                )
+            canonical_record = record.model_copy(update={"params": dict(case.params)})
+            all_results.extend(
+                self.evaluate_case(checks, canonical_record, pack_options=pack_options)
+            )
         return tuple(all_results)
+
+
+def _strict_param_values_equal(expected: Any, observed: Any) -> bool:
+    if isinstance(expected, bool) != isinstance(observed, bool):
+        return False
+    return bool(expected == observed)
+
+
+def _validate_replay_params_match(
+    *,
+    eval_id: str,
+    expected: Mapping[str, Any],
+    observed: Mapping[str, Any],
+) -> None:
+    expected_keys = set(expected.keys())
+    observed_keys = set(observed.keys())
+    if observed_keys != expected_keys:
+        missing = sorted(expected_keys - observed_keys)
+        extra = sorted(observed_keys - expected_keys)
+        raise EvalRuntimeError(
+            f"Replay params mismatch for eval_id {eval_id!r}: "
+            f"missing keys {missing}, unexpected keys {extra}."
+        )
+    for key in sorted(expected_keys):
+        if not _strict_param_values_equal(expected[key], observed[key]):
+            raise EvalRuntimeError(
+                f"Replay param {key!r} for eval_id {eval_id!r} conflicts with compiled slice: "
+                f"expected {expected[key]!r}, got {observed[key]!r}."
+            )
+
+
+_PROTECTED_OUTPUT_TOP_DIRS: frozenset[str] = frozenset(
+    {"guidance", "inbox", "retros", "evalsets", "world"}
+)
+_PROTECTED_STATE_FILES: frozenset[str] = frozenset(
+    {"approvals.jsonl", "traces.jsonl", "audit_events.jsonl"}
+)
+
+
+def _check_output_not_protected(rel_posix: str) -> None:
+    posix = PurePosixPath(rel_posix)
+    parts = posix.parts
+    lower_parts = tuple(p.lower() for p in parts)
+    if not lower_parts or rel_posix == ".":
+        raise PathFenceViolationError(
+            "Path fence violation: --output cannot target the vault root directory."
+        )
+    if lower_parts[0] in _PROTECTED_OUTPUT_TOP_DIRS:
+        raise PathFenceViolationError(
+            f"Path fence violation: --output {rel_posix!r} overlaps protected vault folder "
+            f"{parts[0]!r}."
+        )
+    if rel_posix.lower() == "vault-rules.md":
+        raise PathFenceViolationError(
+            "Path fence violation: --output cannot overwrite VAULT-RULES.md."
+        )
+    if lower_parts[0] == "state":
+        if len(lower_parts) == 1:
+            raise PathFenceViolationError(
+                "Path fence violation: --output cannot target the 'state' directory."
+            )
+        if len(lower_parts) == 2 and lower_parts[1] in _PROTECTED_STATE_FILES:
+            raise PathFenceViolationError(
+                f"Path fence violation: --output {rel_posix!r} overlaps protected vault state file."
+            )
+        if lower_parts[1] == "traces":
+            raise PathFenceViolationError(
+                f"Path fence violation: --output {rel_posix!r} overlaps protected state/traces/."
+            )
 
 
 def _resolve_fenced_output_path(
@@ -491,12 +579,18 @@ def _resolve_fenced_output_path(
         except GuidevaultError as exc:
             raise PathFenceViolationError(exc.message) from exc
         rel = resolved.relative_to(root_resolved).as_posix()
-        return validate_review_note_relpath_on_disk(
+        _check_output_not_protected(rel)
+        validated = validate_review_note_relpath_on_disk(
             root_resolved,
             rel,
             field_name="output",
             require_traces_html=False,
         )
+        if validated.exists() and validated.is_dir():
+            raise PathFenceViolationError(
+                f"Path fence violation: --output {rel!r} points to an existing directory."
+            )
+        return validated
 
     if run_id is not None:
         try:

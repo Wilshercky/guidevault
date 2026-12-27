@@ -586,6 +586,19 @@ class InjectedCardRef(BaseModel):
     spec_hash: str
 
 
+def _validate_audit_events_invocation_id(
+    invocation_id: str,
+    audit_events: tuple[dict[str, Any], ...],
+) -> None:
+    """Fail closed if any audit_events entry carries a different invocation_id."""
+    for audit_ev in audit_events:
+        ev_inv = audit_ev.get("invocation_id")
+        if ev_inv not in (None, "", invocation_id):
+            raise ValueError(
+                f"AuditEvent belongs to invocation_id {ev_inv!r}, expected {invocation_id!r}."
+            )
+
+
 class CaseRunRecord(BaseModel):
     """Normalized sanitized record of a single agent evaluation case execution."""
 
@@ -631,6 +644,7 @@ class CaseRunRecord(BaseModel):
             raise ValueError("session_state_empty=True contradicts session_state_mutated=True.")
         if self.session_state_empty is False and self.session_state_mutated is False:
             raise ValueError("session_state_empty=False contradicts session_state_mutated=False.")
+        _validate_audit_events_invocation_id(self.invocation_id, self.audit_events)
         return self
 
 
@@ -814,13 +828,7 @@ class InvocationTrace(BaseModel):
                     f"Callback event {ev.event_id!r} belongs to invocation_id "
                     f"{ev.invocation_id!r}, expected {self.invocation_id!r}."
                 )
-        for audit_ev in self.audit_events:
-            ev_inv = audit_ev.get("invocation_id")
-            if ev_inv not in (None, "", self.invocation_id):
-                raise ValueError(
-                    f"AuditEvent belongs to invocation_id {ev_inv!r}, "
-                    f"expected {self.invocation_id!r}."
-                )
+        _validate_audit_events_invocation_id(self.invocation_id, self.audit_events)
         return self
 
 
@@ -973,10 +981,29 @@ class ChecksSpec(BaseModel):
     @model_validator(mode="after")
     def _check_uniqueness_and_cases(self) -> ChecksSpec:
         seen_inv: set[str] = set()
+        self_guidance_checks: list[PropertyInvariantSpec] = []
         for inv in self.property_invariants:
             if inv.id in seen_inv:
                 raise ValueError(f"Duplicate Property Invariant id {inv.id!r} in ChecksSpec.")
             seen_inv.add(inv.id)
+            if inv.kind == "core.guidance_injected" and inv.params.get("card_id") == self.card_id:
+                self_guidance_checks.append(inv)
+        if not self_guidance_checks:
+            raise ValueError(
+                f"ChecksSpec for {self.card_id!r} must include a required "
+                "'core.guidance_injected' invariant targeting card_id "
+                f"{self.card_id!r} with exact card_spec_hash."
+            )
+        if len(self_guidance_checks) > 1:
+            raise ValueError(
+                f"ChecksSpec for {self.card_id!r} must not declare duplicate "
+                "self-targeted 'core.guidance_injected' invariants."
+            )
+        if self_guidance_checks[0].params.get("spec_hash") != self.card_spec_hash:
+            raise ValueError(
+                f"Self-targeted 'core.guidance_injected' invariant in ChecksSpec for "
+                f"{self.card_id!r} must pin spec_hash == card_spec_hash."
+            )
         if not self.cases:
             raise ValueError("ChecksSpec must contain at least one compiled evaluation case.")
         seen_cases: set[str] = set()

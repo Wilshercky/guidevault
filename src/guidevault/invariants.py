@@ -72,7 +72,7 @@ class ToolCalledParams(BaseModel):
                 raise ValueError("arg_patterns keys must be non-empty.")
             try:
                 re.compile(pattern)
-            except re.error as exc:
+            except (re.error, OverflowError, ValueError) as exc:
                 raise ValueError(f"Invalid regex for arg_patterns[{key!r}]: {exc}") from exc
         return value
 
@@ -141,7 +141,7 @@ class ResponsePatternParams(BaseModel):
             raise ValueError("pattern must be a non-empty regular expression.")
         try:
             re.compile(value)
-        except re.error as exc:
+        except (re.error, OverflowError, ValueError) as exc:
             raise ValueError(f"Invalid regular expression {value!r}: {exc}") from exc
         return value
 

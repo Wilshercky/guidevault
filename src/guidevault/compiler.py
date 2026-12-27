@@ -13,7 +13,6 @@ from typing import Any, cast
 
 import yaml
 from pydantic import ValidationError
-from yaml.resolver import BaseResolver
 
 from guidevault.errors import (
     CompileError,
@@ -48,6 +47,7 @@ from guidevault.vault import (
     latest_approvals,
     load_approvals,
     load_guidance_cards,
+    safe_load_unique_yaml,
 )
 
 AUTO_GUIDANCE_INVARIANT_ID = "auto_guidance_injected"
@@ -61,35 +61,10 @@ _QUOTED_STR_RE = re.compile(r"'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"")
 _COLON_BIND_RE = re.compile(r"(?<![:\w]):([A-Za-z_][A-Za-z0-9_]*)")
 
 
-class _UniqueKeySafeLoader(yaml.SafeLoader):
-    """YAML SafeLoader rejecting duplicate mapping keys."""
-
-
-def _construct_unique_mapping(
-    loader: _UniqueKeySafeLoader,
-    node: yaml.MappingNode,
-    deep: bool = False,
-) -> dict[Any, Any]:
-    construct_object: Any = cast(Any, loader).construct_object
-    mapping: dict[Any, Any] = {}
-    for key_node, value_node in node.value:
-        key: Any = construct_object(key_node, deep=deep)
-        if key in mapping:
-            raise ValueError(f"Duplicate YAML key: {key!r}")
-        mapping[key] = construct_object(value_node, deep=deep)
-    return mapping
-
-
-_UniqueKeySafeLoader.add_constructor(
-    BaseResolver.DEFAULT_MAPPING_TAG,
-    _construct_unique_mapping,
-)
-
-
 def _safe_load_unique_yaml(raw_text: str, *, source_label: str) -> Any:
     try:
-        return yaml.load(raw_text, Loader=_UniqueKeySafeLoader)  # noqa: S506
-    except (yaml.YAMLError, ValueError) as exc:
+        return safe_load_unique_yaml(raw_text)
+    except (yaml.YAMLError, ValueError, TypeError) as exc:
         raise CompileError(f"{source_label}: invalid YAML block: {exc}") from exc
 
 
@@ -394,9 +369,9 @@ def resolve_sweep_profile(
         if candidate.exists() or candidate.is_symlink():
             return load_sweep_profile_file(root_resolved, safe_name)
 
-        # Try DomainPack sweep_profiles (owning domain pack first, then registry-wide)
+        # Try owning Domain Pack sweep_profiles strictly (no cross-domain registration-order drift)
         try:
-            pack_profile = registry.get_sweep_profile(safe_name)
+            pack_profile = registry.resolve_sweep_profile(safe_name, domain=domain)
         except GuidevaultError:
             pack_profile = None
         if pack_profile is not None:
@@ -601,7 +576,7 @@ def with_auto_guidance_invariant(
     card_spec_hash: str,
     invariants: Sequence[PropertyInvariantSpec],
 ) -> tuple[PropertyInvariantSpec, ...]:
-    """Prepend/refresh canonical auto-injected core.guidance_injected invariant."""
+    """Prepend canonical self-card core.guidance_injected without duplicates or silent rewrites."""
     auto_spec = PropertyInvariantSpec(
         id=AUTO_GUIDANCE_INVARIANT_ID,
         label=f"Guidance Card {card_id} injected with approved spec_hash",
@@ -613,10 +588,12 @@ def with_auto_guidance_invariant(
         if inv.id == AUTO_GUIDANCE_INVARIANT_ID:
             continue
         if inv.kind == "core.guidance_injected" and inv.params.get("card_id") == card_id:
-            updated_params = dict(inv.params)
-            if "spec_hash" in updated_params and updated_params["spec_hash"] is not None:
-                updated_params["spec_hash"] = card_spec_hash
-            others.append(inv.model_copy(update={"params": updated_params}))
+            explicit_hash = inv.params.get("spec_hash")
+            if explicit_hash is not None and explicit_hash != card_spec_hash:
+                raise CompileError(
+                    f"Self-targeted core.guidance_injected invariant {inv.id!r} specifies "
+                    f"mismatched spec_hash {explicit_hash!r}; expected {card_spec_hash!r}."
+                )
             continue
         others.append(inv)
     return (auto_spec, *others)
@@ -698,6 +675,18 @@ def build_compiled_artifacts(
 ) -> CompiledArtifacts:
     """Validate and materialize paired ChecksSpec + ADK EvalSet JSON strings in memory."""
     safe_card_id = validate_safe_identifier(card_id, "card_id")
+
+    # Validate authored invariants strictly BEFORE auto-injection / normalization so invalid
+    # params (e.g. bad spec_hash on self-targeted core.guidance_injected) are never rewritten.
+    for inv in authored_invariants:
+        checker = registry.resolve_invariant_checker(inv.kind, domain=domain)
+        try:
+            checker.validate_params(inv.params)
+        except ValidationError as exc:
+            raise CompileError(
+                f"Invalid params for Property Invariant {inv.id!r} ({inv.kind}): {exc}"
+            ) from exc
+
     all_invariants = with_auto_guidance_invariant(
         card_id=safe_card_id,
         card_spec_hash=card_spec_hash,
@@ -795,6 +784,31 @@ def compile_review_note(
             f"{note.relative_path}: Review Note requires >= 1 structured Property Invariant "
             "(Section 3 `yaml invariants`) or Dynamic Oracle (Section 4 `yaml oracle`)."
         )
+
+    # Validate invariant checkers & oracle runner upfront before Sweep Profile lookup so
+    # UNKNOWN_CHECK_KIND and MISSING_DOMAIN_PACK fail closed with their exact error codes.
+    for inv in authored_invariants:
+        checker = effective_registry.resolve_invariant_checker(
+            inv.kind,
+            domain=note.frontmatter.domain,
+        )
+        try:
+            checker.validate_params(inv.params)
+        except ValidationError as exc:
+            raise CompileError(
+                f"Invalid params for Property Invariant {inv.id!r} ({inv.kind}): {exc}"
+            ) from exc
+    if dynamic_oracle is not None:
+        runner = effective_registry.resolve_oracle_runner(
+            dynamic_oracle.kind,
+            domain=note.frontmatter.domain,
+        )
+        try:
+            runner.validate_spec(dynamic_oracle.spec)
+        except ValidationError as exc:
+            raise CompileError(
+                f"Invalid spec for Dynamic Oracle ({dynamic_oracle.kind}): {exc}"
+            ) from exc
 
     inline_profiles = _extract_inline_sweep_profiles(note)
     profile = resolve_sweep_profile(
@@ -942,17 +956,20 @@ def verify_checks_spec_freshness(
             "--sync-hash` after verifying checks still match."
         )
 
+    has_canonical_self_check = False
     for inv in checks.property_invariants:
-        if (
-            inv.kind == "core.guidance_injected"
-            and inv.params.get("card_id") == checks.card_id
-            and inv.params.get("spec_hash") not in (None, latest.spec_hash)
-        ):
-            raise StaleEvalSpecError(
-                f"evalsets/{checks.card_id}.checks.json invariant {inv.id!r} pins stale "
-                "spec_hash; run `guidevault compile --card "
-                f"{checks.card_id} --sync-hash`."
-            )
+        if inv.kind == "core.guidance_injected" and inv.params.get("card_id") == checks.card_id:
+            if inv.params.get("spec_hash") != latest.spec_hash:
+                raise StaleEvalSpecError(
+                    f"evalsets/{checks.card_id}.checks.json invariant {inv.id!r} pins stale "
+                    f"spec_hash; run `guidevault compile --card {checks.card_id} --sync-hash`."
+                )
+            has_canonical_self_check = True
+    if not has_canonical_self_check:
+        raise StaleEvalSpecError(
+            f"evalsets/{checks.card_id}.checks.json is missing required self-card "
+            "'core.guidance_injected' invariant."
+        )
 
     return card
 

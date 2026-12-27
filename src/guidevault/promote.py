@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 from collections.abc import Sequence
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -61,10 +62,39 @@ from guidevault.vault import (
 )
 
 _STRICT_CONFIG = ConfigDict(frozen=True, extra="forbid")
-_UNCHECKED_BOX_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s*\[\s\]", re.MULTILINE)
-_DEFAULT_REVIEWER_PLACEHOLDER_RE = re.compile(
-    r"^\s*[-*+]?\s*reviewer\s*:\s*`?@reviewer`?\s*$",
-    re.IGNORECASE | re.MULTILINE,
+_UNCHECKED_BOX_RE = re.compile(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?\[\s\]", re.MULTILINE)
+_LIST_PREFIX_RE = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
+_CHECKED_BOX_PREFIX_RE = re.compile(r"^\[[xX]\]\s*")
+_EMPTY_REVIEWER_RE = re.compile(r"^reviewer\s*:\s*$", re.IGNORECASE)
+_REVIEWER_KV_RE = re.compile(r"^reviewer\s*:\s*(.+)$", re.IGNORECASE)
+_PLACEHOLDER_REVIEWER_TOKENS: frozenset[str] = frozenset(
+    {
+        "@reviewer",
+        "reviewer",
+        "todo",
+        "tbd",
+        "n/a",
+        "na",
+        "none",
+        "pending",
+        "placeholder",
+        "fixme",
+        "wip",
+    }
+)
+_PLACEHOLDER_PREFIXES: tuple[str, ...] = (
+    "todo:",
+    "todo ",
+    "tbd:",
+    "tbd ",
+    "fixme:",
+    "fixme ",
+    "placeholder:",
+    "placeholder ",
+    "pending:",
+    "pending ",
+    "n/a:",
+    "none:",
 )
 
 
@@ -84,21 +114,82 @@ class PromoteResult(BaseModel):
     approval_record: ApprovalRecord
 
 
+def _normalize_signoff_line(raw_line: str) -> str:
+    text = raw_line.strip()
+    while True:
+        updated = _LIST_PREFIX_RE.sub("", text, count=1).strip()
+        updated = _CHECKED_BOX_PREFIX_RE.sub("", updated, count=1).strip()
+        if updated == text:
+            break
+        text = updated
+    if text in {"-", "*", "+"}:
+        return ""
+    return text
+
+
+def _is_signoff_placeholder(text: str) -> bool:
+    cleaned = text.strip().strip("`").strip()
+    if not cleaned:
+        return True
+    lowered = cleaned.lower().rstrip(".:;!")
+    if lowered in _PLACEHOLDER_REVIEWER_TOKENS:
+        return True
+    return cleaned.lower().startswith(_PLACEHOLDER_PREFIXES)
+
+
 def _validate_section5_sign_off(note: ReviewNote) -> None:
     loc = note.relative_path or note.frontmatter.target_card_id
     sec5 = note.sections.human_sign_off
-    if not sec5.has_substantive_content:
+    without_comments = re.sub(r"<!--.*?-->", "", sec5.content, flags=re.DOTALL)
+    if _UNCHECKED_BOX_RE.search(without_comments):
+        raise PromoteError(
+            f"{loc}: Section 5 (Human sign-off) still has unchecked checklist items ('[ ]')."
+        )
+
+    substantive_lines = 0
+    for raw_line in without_comments.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        normalized = _normalize_signoff_line(raw_line)
+        if not normalized:
+            continue
+        if _EMPTY_REVIEWER_RE.match(normalized):
+            raise PromoteError(
+                f"{loc}: Section 5 (Human sign-off) contains an empty Reviewer label."
+            )
+        kv_match = _REVIEWER_KV_RE.match(normalized)
+        if kv_match is not None:
+            reviewer_val = kv_match.group(1)
+            if _is_signoff_placeholder(reviewer_val):
+                raise PromoteError(
+                    f"{loc}: Section 5 (Human sign-off) contains placeholder reviewer "
+                    f"{reviewer_val.strip()!r}."
+                )
+            substantive_lines += 1
+            continue
+        if _is_signoff_placeholder(normalized):
+            raise PromoteError(
+                f"{loc}: Section 5 (Human sign-off) contains placeholder text {normalized!r}."
+            )
+        substantive_lines += 1
+
+    if substantive_lines == 0:
         raise PromoteError(
             f"{loc}: Section 5 (Human sign-off) must contain substantive reviewer sign-off."
         )
-    if _UNCHECKED_BOX_RE.search(sec5.content):
-        raise PromoteError(
-            f"{loc}: Section 5 (Human sign-off) still has unchecked checklist items ('- [ ]')."
+
+
+def _validate_destination_dirs_preflight(vault_root: Path) -> None:
+    """Verify every promote destination directory is absent or a real non-symlink directory."""
+    for rel_dir in ("guidance", "retros", "evalsets", "state", "inbox", "inbox/processed"):
+        target = validate_review_note_relpath_on_disk(
+            vault_root,
+            rel_dir,
+            field_name=rel_dir,
+            require_traces_html=False,
         )
-    if _DEFAULT_REVIEWER_PLACEHOLDER_RE.search(sec5.content):
-        raise PromoteError(
-            f"{loc}: Section 5 (Human sign-off) still contains the default '@reviewer' placeholder."
-        )
+        if target.exists() and not target.is_dir():
+            raise PromoteError(
+                f"Destination directory {rel_dir!r} is blocked by a non-directory entry."
+            )
 
 
 def _resolve_unprocessed_inbox_note(vault_root: Path, note_path: Path | str) -> Path:
@@ -291,8 +382,9 @@ def promote_review_note(
     if not root_resolved.is_dir():
         raise PromoteError(f"Vault root directory does not exist: {root_resolved}")
 
-    # 1. Path fence on input Review Note (must be unprocessed file inside inbox/)
+    # 1. Path fence on input Review Note and destination directories (must be real dirs)
     resolved_note_path = _resolve_unprocessed_inbox_note(root_resolved, note_path)
+    _validate_destination_dirs_preflight(root_resolved)
 
     # 2. Load, parse, and verify promotion readiness + explicit file refs
     try:
@@ -358,6 +450,11 @@ def promote_review_note(
             else (existing_checks.sweep_profile if existing_checks is not None else None)
         )
     )
+    can_fallback_to_existing = (
+        existing_checks is not None
+        and not inline_sweeps
+        and (fm.sweep_profile is None or fm.sweep_profile == existing_checks.sweep_profile)
+    )
     profile = resolve_sweep_profile(
         root_resolved,
         profile_name=fm.sweep_profile
@@ -370,7 +467,11 @@ def promote_review_note(
         domain=fm.domain,
         registry=effective_registry,
         inline_profiles=inline_sweeps,
-        fallback_cases=existing_checks.cases if existing_checks is not None else (),
+        fallback_cases=(
+            existing_checks.cases
+            if (existing_checks is not None and can_fallback_to_existing)
+            else ()
+        ),
     )
 
     # 7. Run Guards #1-#5 on the current vault BEFORE any write
@@ -407,6 +508,11 @@ def promote_review_note(
         field_name="guidance_card",
         require_traces_html=False,
     )
+    if existing_card is None and (card_target.exists() or card_target.is_symlink()):
+        raise PromoteError(
+            f"Destination {card_relpath!r} is already occupied by another file/card "
+            f"(expected card id {target_card_id!r}); refusing to overwrite."
+        )
 
     all_vault_ids = non_card_ids | {c.id for c in existing_cards} | {target_card_id}
     retro_id, retro_target = _derive_unique_retro_id(root_resolved, fm.trace_id, all_vault_ids)
@@ -484,14 +590,18 @@ def promote_review_note(
         require_traces_html=False,
     )
 
-    # 10. Commit phase: all validations succeeded; execute atomic writes with rollback safety
+    # 10. Commit phase: stage ALL reversible writes AND archive move BEFORE appending the
+    #     final immutable Approval Record so any failure rolls back cleanly with zero active card.
     prior_card_bytes = card_target.read_bytes() if card_target.exists() else None
     prior_evalset_bytes = evalset_target.read_bytes() if evalset_target.exists() else None
     prior_checks_bytes = checks_target.read_bytes() if checks_target.exists() else None
+    processed_dir_existed = processed_target.parent.exists()
 
     retro_written = False
     card_written = False
-    evalsets_written = False
+    evalset_written = False
+    checks_written = False
+    note_moved = False
     approval_record: ApprovalRecord | None = None
 
     try:
@@ -500,6 +610,17 @@ def promote_review_note(
 
         atomic_write_text(card_target, card_markdown)
         card_written = True
+
+        atomic_write_text(evalset_target, artifacts.evalset_json)
+        evalset_written = True
+
+        atomic_write_text(checks_target, artifacts.checks_json)
+        checks_written = True
+
+        processed_target.parent.mkdir(parents=True, exist_ok=True)
+        ensure_within_vault(root_resolved, processed_target.parent)
+        os.replace(resolved_note_path, processed_target)
+        note_moved = True
 
         approval_record = append_approval(
             root_resolved,
@@ -510,25 +631,23 @@ def promote_review_note(
             note=note or f"Promoted from {review_note.relative_path}",
             approved_at_utc=now_utc,
         )
-
-        atomic_write_text(evalset_target, artifacts.evalset_json)
-        atomic_write_text(checks_target, artifacts.checks_json)
-        evalsets_written = True
-
-        processed_target.parent.mkdir(parents=True, exist_ok=True)
-        ensure_within_vault(root_resolved, processed_target.parent)
-        os.replace(resolved_note_path, processed_target)
     except BaseException:
         if approval_record is None:
-            if evalsets_written:
-                if prior_evalset_bytes is None:
-                    evalset_target.unlink(missing_ok=True)
-                else:
-                    evalset_target.write_bytes(prior_evalset_bytes)
+            if note_moved and processed_target.exists():
+                os.replace(processed_target, resolved_note_path)
+            if not processed_dir_existed and processed_target.parent.is_dir():
+                with suppress(OSError):
+                    processed_target.parent.rmdir()
+            if checks_written:
                 if prior_checks_bytes is None:
                     checks_target.unlink(missing_ok=True)
                 else:
                     checks_target.write_bytes(prior_checks_bytes)
+            if evalset_written:
+                if prior_evalset_bytes is None:
+                    evalset_target.unlink(missing_ok=True)
+                else:
+                    evalset_target.write_bytes(prior_evalset_bytes)
             if card_written:
                 if prior_card_bytes is None:
                     card_target.unlink(missing_ok=True)
