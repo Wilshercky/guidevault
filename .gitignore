@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+
+# Caches & tooling
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# OS
+.DS_Store
+
+# Binary SQLite databases (generated synthetically in Python, never committed)
+*.sqlite
+*.sqlite3
+*.db
+
+# Local environment secrets
+.env
+.env.*
+
+# Runtime evaluation reports
+state/reports/

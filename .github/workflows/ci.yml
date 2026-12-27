@@ -1,0 +1,38 @@
+name: Offline CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  GEMINI_API_KEY: ""
+
+jobs:
+  offline-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Core-only install check (no sqlglot)
+        run: |
+          uv sync --frozen --no-extra text2sql
+          uv run --no-sync python -c "import importlib.util, guidevault; assert importlib.util.find_spec('sqlglot') is None"
+
+      - name: Full dev + text2sql offline gate
+        run: |
+          uv sync --frozen --extra text2sql --group dev
+          make check
