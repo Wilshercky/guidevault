@@ -14,12 +14,17 @@ def get_domain_pack() -> DomainPack:
             "The 'text2sql' domain pack requires 'sqlglot'. "
             "Install it with: pip install 'guidevault[text2sql]'"
         )
+
+    from guidevault.packs.text2sql.invariants import TEXT2SQL_INVARIANT_CHECKERS
+    from guidevault.packs.text2sql.oracle import TEXT2SQL_ORACLE_RUNNERS
+    from guidevault.packs.text2sql.sweeps import TEXT2SQL_SWEEP_PROFILES
+
     return DomainPack(
         name="text2sql",
         domain="text2sql",
-        invariant_checkers={},
-        oracle_runners={},
-        sweep_profiles={},
+        invariant_checkers=TEXT2SQL_INVARIANT_CHECKERS,
+        oracle_runners=TEXT2SQL_ORACLE_RUNNERS,
+        sweep_profiles=TEXT2SQL_SWEEP_PROFILES,
     )
 
 

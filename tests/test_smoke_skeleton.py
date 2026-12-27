@@ -107,12 +107,19 @@ def test_core_models_are_frozen_and_forbid_extra() -> None:
 
 
 def test_registry_discovers_text2sql_and_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib.util
+
     registry = DomainPackRegistry()
     assert "text2sql" in registry.list_pack_names()
 
-    pack = registry.get_pack("text2sql")
-    assert pack.name == "text2sql"
-    assert pack.domain == "text2sql"
+    if importlib.util.find_spec("sqlglot") is None:
+        with pytest.raises(MissingDomainPackError) as no_sqlglot_exc:
+            registry.get_pack("text2sql")
+        assert no_sqlglot_exc.value.code == "MISSING_DOMAIN_PACK"
+    else:
+        pack = registry.get_pack("text2sql")
+        assert pack.name == "text2sql"
+        assert pack.domain == "text2sql"
 
     with pytest.raises(MissingDomainPackError) as missing_exc:
         registry.get_pack("nonexistent_pack")

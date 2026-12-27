@@ -89,3 +89,40 @@ def test_rejects_eval_extra_package_in_uv_lock(tmp_path: Path) -> None:
     violations = check_lockfile(pyproject, lockfile)
     assert any("google-cloud-aiplatform" in v for v in violations)
     assert any("pandas" in v for v in violations)
+
+
+def test_text2sql_pack_fails_closed_without_sqlglot_and_never_eagerly_imports_adk() -> None:
+    import importlib.util
+    import subprocess
+    import sys
+
+    if importlib.util.find_spec("sqlglot") is None:
+        code = (
+            "import sys, guidevault\n"
+            "assert 'google.adk' not in sys.modules\n"
+            "from guidevault.registry import DomainPackRegistry\n"
+            "from guidevault.errors import MissingDomainPackError\n"
+            "reg = DomainPackRegistry(discover=True)\n"
+            "try:\n"
+            "    reg.get_pack('text2sql')\n"
+            "    raise AssertionError('Expected MissingDomainPackError')\n"
+            "except MissingDomainPackError as exc:\n"
+            "    assert exc.code == 'MISSING_DOMAIN_PACK'\n"
+        )
+    else:
+        code = (
+            "import sys, guidevault\n"
+            "assert 'google.adk' not in sys.modules\n"
+            "from guidevault.packs.text2sql import get_domain_pack\n"
+            "pack = get_domain_pack()\n"
+            "assert pack.name == 'text2sql'\n"
+            "assert len(pack.invariant_checkers) == 8\n"
+            "assert 'google.adk' not in sys.modules\n"
+        )
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
