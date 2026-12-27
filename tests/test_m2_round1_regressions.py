@@ -229,6 +229,11 @@ _SWEEP_WRAPPED = (
         ("checked-tbd", "- [x] TBD\n"),
         ("ordered-todo", "1. TODO: add check later\n"),
         ("star-placeholder", "* placeholder\n"),
+        ("star-pending", "* pending\n"),
+        ("dash-pending-colon", "- pending: add invariant later\n"),
+        ("dash-pending-review", "- pending review\n"),
+        ("dash-pending-signoff", "- pending sign-off\n"),
+        ("dash-pending-approval", "- pending approval\n"),
         ("standalone-sweep", _SWEEP_ONLY),
         ("wrapped-sweep", _SWEEP_WRAPPED),
     ],
@@ -254,6 +259,56 @@ def test_b3_placeholder_or_sweep_only_fails_minimum_checks_and_active_lint(
     report = lint_vault(vault)
     assert report.ok is False, f"Expected active lint fail for {section_slot}/{label}"
     assert any(v.guard == "schema_and_ids" for v in report.violations)
+
+
+@pytest.mark.parametrize(
+    ("label", "prose_body"),
+    [
+        ("plain", "Pending orders must be excluded from the count.\n"),
+        ("bulleted", "- Pending orders must be excluded from the count.\n"),
+        (
+            "with-top-level-sweep",
+            _SWEEP_ONLY + "\nPending orders must be excluded from the count.\n",
+        ),
+        (
+            "with-wrapped-sweep",
+            _SWEEP_WRAPPED + "\n- Pending orders must be excluded from the count.\n",
+        ),
+    ],
+)
+@pytest.mark.parametrize("section_slot", ["sec2", "sec3", "sec4"])
+def test_b3_genuine_pending_domain_prose_accepted_across_sections_2_to_4(
+    tmp_path: Path,
+    label: str,
+    prose_body: str,
+    section_slot: str,
+) -> None:
+    if section_slot == "sec2" and "sweep" in label:
+        # Section 2 (General rule) forbids Sweep Profiles by Guard #4; test plain/bulleted in Sec 2.
+        return
+    vault = init_vault(tmp_path / f"vault_b3_pending_{section_slot}_{label}")
+    sec2 = prose_body if section_slot == "sec2" else "Count only eligible items.\n"
+    sec3 = (
+        prose_body
+        if section_slot == "sec3"
+        else ("- Output excludes refunded items.\n" if section_slot == "sec2" else "<!-- opt -->\n")
+    )
+    sec4 = prose_body if section_slot == "sec4" else "<!-- optional -->\n"
+    note_path = _write_note(
+        vault,
+        "pending_ok.md",
+        status="active",
+        sec2=sec2,
+        sec3=sec3,
+        sec4=sec4,
+    )
+
+    note = load_review_note_file(vault, note_path)
+    assert note.has_general_rule is True
+    assert note.has_minimum_checks is True
+    validate_promotion_readiness(note)
+    report = lint_vault(vault)
+    assert report.ok is True, f"Unexpected violations for {section_slot}/{label}: {report}"
 
 
 @pytest.mark.parametrize("section_slot", ["sec3", "sec4"])
@@ -397,6 +452,58 @@ def test_b5_active_review_note_fails_on_missing_explicit_refs_and_draft_warns(
     assert r5.ok is True
     assert r5.warnings == ()
     validate_promotion_readiness(load_review_notes(v5)[0])
+
+
+@pytest.mark.parametrize(
+    ("label", "trace_html", "source_retro"),
+    [
+        ("trace-html-only", "state/traces/missing.html", None),
+        ("source-retro-path-only", None, "retros/missing.md"),
+        ("both-explicit-refs", "state/traces/missing.html", "retros/missing.md"),
+    ],
+)
+def test_b5_unbound_validate_promotion_readiness_fails_closed_on_explicit_file_refs(
+    tmp_path: Path,
+    label: str,
+    trace_html: str | None,
+    source_retro: str | None,
+) -> None:
+    vault = init_vault(tmp_path / f"v_unbound_{label}")
+    note_path = _write_note(
+        vault,
+        "unbound.md",
+        status="active",
+        trace_html=trace_html,
+        source_retro=source_retro,
+    )
+    note = parse_review_note(
+        note_path.read_text(encoding="utf-8"),
+        source_label="inbox/unbound.md",
+        relative_path="inbox/unbound.md",
+    )
+    with pytest.raises(ReviewNoteValidationError, match="vault_root") as exc_info:
+        validate_promotion_readiness(note)
+    assert exc_info.value.code == "REVIEW_NOTE_VALIDATION"
+
+
+def test_b5_unbound_validate_promotion_readiness_allows_omitted_or_bare_retro_id(
+    tmp_path: Path,
+) -> None:
+    vault = init_vault(tmp_path / "v_unbound_ok")
+    for filename, source_retro in (("omitted.md", None), ("bare_retro.md", "retro_blue")):
+        note_path = _write_note(
+            vault,
+            filename,
+            status="active",
+            trace_html=None,
+            source_retro=source_retro,
+        )
+        note = parse_review_note(
+            note_path.read_text(encoding="utf-8"),
+            source_label=f"inbox/{filename}",
+            relative_path=f"inbox/{filename}",
+        )
+        validate_promotion_readiness(note)
 
 
 # --- N1: Exact 1-based diagnostic line numbers across Sections 1-4 ---

@@ -287,6 +287,13 @@ def validate_minimum_checks(note: ReviewNote) -> None:
         )
 
 
+def has_explicit_review_note_file_refs(frontmatter: ReviewNoteFrontmatter) -> bool:
+    """Return True when frontmatter declares explicit trace_html or path-form source_retro."""
+    return frontmatter.trace_html is not None or (
+        frontmatter.source_retro is not None and is_path_form_source_retro(frontmatter.source_retro)
+    )
+
+
 def validate_promotion_readiness(
     note: ReviewNote,
     *,
@@ -301,7 +308,13 @@ def validate_promotion_readiness(
     validate_minimum_checks(note)
 
     effective_root = Path(vault_root).resolve() if vault_root is not None else note.bound_vault_root
-    if effective_root is not None:
+    if has_explicit_review_note_file_refs(note.frontmatter):
+        if effective_root is None:
+            raise ReviewNoteValidationError(
+                f"{loc}: Review Note declares explicit file reference(s); verifying them for "
+                "promotion readiness requires vault_root (or loading from disk via "
+                "load_review_note_file / load_review_notes)."
+            )
         missing_refs = find_missing_review_note_file_refs(effective_root, note.frontmatter)
         if missing_refs:
             raise ReviewNoteValidationError(f"{loc}: {'; '.join(missing_refs)}")

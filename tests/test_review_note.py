@@ -15,6 +15,7 @@ from guidevault.review_note import (
     load_review_notes,
     parse_review_note,
     seed_review_note_markdown,
+    validate_minimum_checks,
     validate_promotion_readiness,
 )
 from guidevault.vault import init_vault
@@ -175,7 +176,7 @@ def test_parse_valid_five_section_review_note_and_ignore_fenced_headings() -> No
     assert "Always exclude refunded orders." in note.sections.general_rule.content
     assert "inv_exclude_refunds" in note.sections.property_invariants.content
     assert note.has_minimum_checks is True
-    validate_promotion_readiness(note)
+    validate_minimum_checks(note)
 
 
 def test_parse_review_note_rejects_missing_section() -> None:
@@ -234,6 +235,7 @@ def test_minimum_check_rule_requires_property_invariant_or_dynamic_oracle() -> N
 
     # Section 3 empty, Section 4 has Dynamic Oracle -> passes minimum check rule
     oracle_only_md = _valid_review_note_md(
+        trace_html=None,
         sec3="<!-- None yet -->\n",
         sec4=(
             "```yaml\n"
