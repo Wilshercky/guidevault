@@ -5,8 +5,11 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Sequence
+from enum import StrEnum
 from pathlib import Path
+from typing import Any, cast
 
+import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from guidevault.errors import GuidevaultError, TamperOrUnapprovedError
@@ -16,7 +19,15 @@ from guidevault.models import (
     GuidanceCardFrontmatter,
     GuidanceCardStatus,
     IncidentRetroFrontmatter,
+    ReviewNote,
+    ReviewNoteFrontmatter,
     WorldFactFrontmatter,
+    is_sweep_profile_yaml_mapping,
+)
+from guidevault.review_note import (
+    find_missing_review_note_file_refs,
+    parse_review_note_sections,
+    validate_review_note_relpath_on_disk,
 )
 from guidevault.vault import (
     latest_approvals,
@@ -53,6 +64,8 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("macos-home-path", re.compile(r"(?<!\w)/" + r"Users/")),
     ("linux-home-path", re.compile(r"(?<!\w)/" + r"home/")),
     ("windows-home-path", re.compile(r"\b[A-Za-z]:\\" + r"Users\\")),
+    ("pii-email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("pii-ssn", re.compile(r"(?<![0-9A-Fa-f-])\d{3}-\d{2}-\d{4}(?![0-9A-Fa-f-])")),
 )
 
 _NON_EMPTY_ENV_ASSIGN_RE = re.compile(
@@ -159,13 +172,105 @@ _SNAPSHOT_TABLE_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 _PINNED_SNAPSHOT_KEY_RE = re.compile(
-    r'"(?:expected_rows|expected_output|expected_result|pinned_result|snapshot_date)"\s*:',
+    r'"?(?:expected_rows|expected_output|expected_result|pinned_result|snapshot_date)"?\s*:',
     re.IGNORECASE,
 )
 
+# Guard 4 M2 extensions: pinned filter/date/LIMIT literals & trace entity names.
+_PINNED_SQL_LIMIT_RE = re.compile(r"\bLIMIT\s+\d+\b", re.IGNORECASE)
+_POLICY_LIMIT_PREFIX_RE = re.compile(
+    r"\b(?:rate|retry|retries|time|size|char|character|token|budget|credit|spend|"
+    r"order|daily|monthly|weekly|annual|upper|lower|max|maximum|min|minimum|"
+    r"approval|row|memory|timeout)\s+limit\s+\d+\b",
+    re.IGNORECASE,
+)
+_PINNED_ISO_DATE_RE = re.compile(r"\b(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\b")
+_PINNED_YEAR_MONTH_RE = re.compile(r"\b(?:19|20)\d{2}-(?:0[1-9]|1[0-2])\b")
+_PINNED_QUARTER_YEAR_RE = re.compile(
+    r"\b(?:Q[1-4]\s*[-/]?\s*(?:19|20)\d{2}|(?:19|20)\d{2}\s*[-/]?\s*Q[1-4]|FY\s*(?:19|20)?\d{2})\b",
+    re.IGNORECASE,
+)
+_PINNED_MONTH_YEAR_RE = re.compile(
+    r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December"
+    r"|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\s+(?:19|20)\d{2}\b",
+    re.IGNORECASE,
+)
+_PINNED_YEAR_FILTER_RE = re.compile(
+    r"\b(?:year|order_date|created_at|updated_at|event_date|date|period|timestamp)"
+    r"\s*(?:=|>=|<=|>|<|BETWEEN)\s*['\"]?(?:19|20)\d{2}\b",
+    re.IGNORECASE,
+)
+_VOLATILE_FILTER_COLS = (
+    r"(?:region|country|country_code|market|territory|customer|customer_name|customer_id|"
+    r"client|client_name|client_id|account|account_name|account_id|merchant|merchant_name|"
+    r"merchant_id|vendor|vendor_name|store|store_id|company|company_name|product|product_name|"
+    r"product_id|sku|city|segment|channel|tenant_id|org_id|user_id)"
+)
+_PINNED_SQL_FILTER_RE = re.compile(
+    rf"\b{_VOLATILE_FILTER_COLS}\s*"
+    r"(?:(?:=|!=|<>|LIKE|ILIKE)\s*(?:'[^']+'|\"[^\"]+\"|\d+)"
+    r"|IN\s*\(\s*(?:'[^']+'|\"[^\"]+\"|\d+))",
+    re.IGNORECASE,
+)
+_PINNED_YAML_FILTER_RE = re.compile(
+    rf"^\s*(?:-\s*)?{_VOLATILE_FILTER_COLS}\s*:\s*['\"]?"
+    r"(?!\{\{|:|\$)[A-Za-z0-9][A-Za-z0-9 _.-]*['\"]?\s*$",
+    re.IGNORECASE,
+)
+_PINNED_PROSE_REGION_RE = re.compile(
+    r"\b(?i:filter(?:ed)?\s+(?:to|by|for|on)|only\s+(?:include|for|in)"
+    r"|hardcode(?:d)?\s+(?:to|for)?)\s+(?i:region\s+|country\s+|market\s+)?"
+    r"(?:EMEA|APAC|AMER|LATAM|NA|US|EU|UK)\b"
+)
+_CORP_ENTITY_NAME_RE = re.compile(
+    r"\b[A-Z][A-Za-z0-9&]+(?:\s+[A-Z][A-Za-z0-9&]+){0,3}\s+"
+    r"(?:Corp\.?|Inc\.?|LLC|Ltd\.?|GmbH|PLC|Co\.?)\b"
+)
+_CONCRETE_ENTITY_ID_RE = re.compile(
+    r"\b(?:cust|customer|acct|account|ord|order|merch|merchant|user|usr|tenant|org|inv|trace)"
+    r"[_-]\d{2,}\b",
+    re.IGNORECASE,
+)
+_PINNED_PROSE_ENTITY_RE = re.compile(
+    r"\b(?i:for|exclude|include|only)\s+"
+    r"(?i:customer|client|account|merchant|vendor|company)\s+"
+    r"['\"]?([A-Z][A-Za-z0-9_-]{2,})['\"]?"
+)
+_NON_ENTITY_ACRONYMS: frozenset[str] = frozenset(
+    {
+        "API",
+        "AOV",
+        "ARR",
+        "CSV",
+        "CTR",
+        "CVR",
+        "GMV",
+        "HTML",
+        "ID",
+        "JSON",
+        "KPI",
+        "LTV",
+        "MRR",
+        "SLA",
+        "SQL",
+        "URL",
+        "UTC",
+        "VIP",
+        "YAML",
+    }
+)
+_YAML_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})[ \t]*(ya?ml)?[ \t]*$", re.IGNORECASE)
+
+
+class LintSeverity(StrEnum):
+    """Severity level for a guidevault lint diagnostic."""
+
+    ERROR = "error"
+    WARNING = "warning"
+
 
 class LintViolation(BaseModel):
-    """Single fail-closed diagnostic emitted by guidevault lint."""
+    """Single fail-closed or warn-only diagnostic emitted by guidevault lint."""
 
     model_config = _STRICT_CONFIG
 
@@ -173,9 +278,12 @@ class LintViolation(BaseModel):
     path: str
     message: str
     line: int | None = None
+    severity: LintSeverity = LintSeverity.ERROR
 
     def format_diagnostic(self) -> str:
         loc = f"{self.path}:{self.line}" if self.line is not None else self.path
+        if self.severity is LintSeverity.WARNING:
+            return f"[WARNING][{self.guard}] {loc}: {self.message}"
         return f"[{self.guard}] {loc}: {self.message}"
 
 
@@ -185,6 +293,7 @@ class LintReport(BaseModel):
     model_config = _STRICT_CONFIG
 
     violations: tuple[LintViolation, ...]
+    warnings: tuple[LintViolation, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -253,11 +362,106 @@ def _is_policy_definition_table(header_line: str) -> bool:
     )
 
 
-def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
-    """Guard 4: reject volatile totals, ranked Top-N answer lists, or pinned snapshots."""
+def _is_sweep_profile_yaml(parsed: Any) -> bool:
+    """Return True when parsed YAML strictly validates as a SweepProfile with >= 1 slice."""
+    return is_sweep_profile_yaml_mapping(parsed)
+
+
+def _is_invariant_yaml(parsed: Any) -> bool:
+    """Return True when parsed YAML represents Property Invariant definition(s)."""
+    items: list[Any] = cast(list[Any], parsed) if isinstance(parsed, list) else [parsed]
+    if not items:
+        return False
+    for raw_item in items:
+        if not isinstance(raw_item, dict):
+            return False
+        typed_item = cast(dict[Any, Any], raw_item)
+        kind_val = typed_item.get("kind")
+        if not isinstance(kind_val, str) or not kind_val.strip():
+            return False
+    return True
+
+
+def _classify_fenced_yaml_blocks(
+    lines: Sequence[str],
+    *,
+    allow_invariant_params: bool,
+    allow_sweep_profile: bool,
+) -> tuple[set[int], set[int]]:
+    """Return 1-based line sets for permitted Sweep Profile slices and Invariant param blocks."""
+    sweep_lines: set[int] = set()
+    invariant_lines: set[int] = set()
+    if not allow_invariant_params and not allow_sweep_profile:
+        return sweep_lines, invariant_lines
+
+    idx = 0
+    while idx < len(lines):
+        open_match = _YAML_FENCE_OPEN_RE.match(lines[idx])
+        if open_match is None or not open_match.group(2):
+            idx += 1
+            continue
+        fence_char = open_match.group(1)[0]
+        fence_len = len(open_match.group(1))
+        block_start = idx + 1
+        end_idx = block_start
+        while end_idx < len(lines):
+            stripped = lines[end_idx].strip()
+            if stripped.startswith(fence_char * fence_len) and stripped.strip(fence_char) == "":
+                break
+            end_idx += 1
+        block_text = "\n".join(lines[block_start:end_idx])
+        try:
+            parsed: Any = yaml.safe_load(block_text)
+        except yaml.YAMLError:
+            parsed = None
+
+        if allow_sweep_profile and _is_sweep_profile_yaml(parsed):
+            # Only exempt lines inside the slices: section (never name:/description: headers).
+            slices_start: int | None = None
+            for scan_idx in range(block_start, end_idx):
+                if re.match(r"^\s*slices\s*:", lines[scan_idx]):
+                    slices_start = scan_idx + 1  # 1-based line number
+                    break
+            if slices_start is not None:
+                sweep_lines.update(range(slices_start, end_idx + 1))
+        elif allow_invariant_params and _is_invariant_yaml(parsed):
+            invariant_lines.update(range(block_start + 1, end_idx + 1))
+
+        idx = end_idx + 1
+
+    return sweep_lines, invariant_lines
+
+
+def _scan_parametric_text(
+    text: str,
+    *,
+    rel: str,
+    severity: LintSeverity = LintSeverity.ERROR,
+    line_offset: int = 0,
+    allow_invariant_params: bool = False,
+    allow_sweep_profile: bool = False,
+    subject_label: str = "Guidance Card",
+) -> list[LintViolation]:
+    """Guard 4: scan text for volatile totals, Top-N lists, entities, and pinned literals."""
     violations: list[LintViolation] = []
-    rel = card.relative_path or f"guidance/{card.id}.md"
-    lines = card.body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+    def _emit(line_no: int, message: str) -> None:
+        violations.append(
+            LintViolation(
+                guard="parametric_rule",
+                path=rel,
+                line=line_offset + line_no,
+                message=message,
+                severity=severity,
+            )
+        )
+
+    sweep_lines, invariant_lines = _classify_fenced_yaml_blocks(
+        lines,
+        allow_invariant_params=allow_invariant_params,
+        allow_sweep_profile=allow_sweep_profile,
+    )
 
     # Pass 1: Classify whole Markdown tables BEFORE scanning individual currency/numeric cells.
     policy_table_lines: set[int] = set()
@@ -284,13 +488,9 @@ def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
                 policy_table_lines.update(table_line_range)
             elif numeric_rows >= 2 or multi_pct_rows >= 1:
                 snapshot_table_lines.update(table_line_range)
-                violations.append(
-                    LintViolation(
-                        guard="parametric_rule",
-                        path=rel,
-                        line=table_start,
-                        message="Pinned numeric result table snapshot detected in Guidance Card.",
-                    )
+                _emit(
+                    table_start,
+                    f"Pinned numeric result table snapshot detected in {subject_label}.",
                 )
             idx = row_idx
             continue
@@ -305,29 +505,21 @@ def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
     for line_no, line in enumerate(lines, start=1):
         if line_no in policy_table_lines or line_no in snapshot_table_lines:
             if ranked_streak >= 2:
-                violations.append(
-                    LintViolation(
-                        guard="parametric_rule",
-                        path=rel,
-                        line=ranked_start_line,
-                        message="Fixed ranked Top-N entity-value list detected in Guidance Card.",
-                    )
+                _emit(
+                    ranked_start_line,
+                    f"Fixed ranked Top-N entity-value list detected in {subject_label}.",
                 )
             ranked_streak = 0
             if pct_entity_streak >= 2:
-                violations.append(
-                    LintViolation(
-                        guard="parametric_rule",
-                        path=rel,
-                        line=pct_entity_start_line,
-                        message=(
-                            "Pinned regional/entity percentage snapshot detected in Guidance Card."
-                        ),
-                    )
+                _emit(
+                    pct_entity_start_line,
+                    f"Pinned regional/entity percentage snapshot detected in {subject_label}.",
                 )
             pct_entity_streak = 0
             continue
 
+        in_sweep_block = line_no in sweep_lines
+        in_invariant_block = line_no in invariant_lines
         has_threshold_ctx = bool(_THRESHOLD_CONTEXT_RE.search(line))
         has_snapshot_cue = bool(_SNAPSHOT_RESULT_CUE_RE.search(line))
         is_threshold_total_rule = bool(_THRESHOLD_QUALIFIER_BEFORE_TOTAL_RE.search(line)) and (
@@ -339,50 +531,22 @@ def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
             for match in _VOLATILE_TOTAL_ASSERTION_RE.finditer(line)
         )
         if volatile_assertion:
-            violations.append(
-                LintViolation(
-                    guard="parametric_rule",
-                    path=rel,
-                    line=line_no,
-                    message="Hard-coded volatile aggregate total assertion detected.",
-                )
-            )
+            _emit(line_no, "Hard-coded volatile aggregate total assertion detected.")
         if _VOLATILE_CURRENCY_RE.search(line) and (
             volatile_assertion
             or (not has_threshold_ctx)
             or (has_snapshot_cue and not is_threshold_total_rule)
         ):
-            violations.append(
-                LintViolation(
-                    guard="parametric_rule",
-                    path=rel,
-                    line=line_no,
-                    message="Hard-coded volatile currency total detected in Guidance Card.",
-                )
-            )
+            _emit(line_no, f"Hard-coded volatile currency total detected in {subject_label}.")
         if _RANKED_TOP_N_INLINE_RE.search(line):
-            violations.append(
-                LintViolation(
-                    guard="parametric_rule",
-                    path=rel,
-                    line=line_no,
-                    message="Fixed ranked Top-N entity answer list detected.",
-                )
-            )
+            _emit(line_no, "Fixed ranked Top-N entity answer list detected.")
         if _PINNED_SNAPSHOT_KEY_RE.search(line):
-            violations.append(
-                LintViolation(
-                    guard="parametric_rule",
-                    path=rel,
-                    line=line_no,
-                    message="Pinned result snapshot payload detected in Guidance Card.",
-                )
-            )
+            _emit(line_no, f"Pinned result snapshot payload detected in {subject_label}.")
 
         # Multi-percentage regional/metric snapshot on a single line:
         # Observed/pinned entity/region/period percentage snapshots take strict precedence over
         # descriptive participles like "(rounded)" or "(clamped)"; only explicit imperative
-        # formatting/range rules or policy thresholds are exempted.
+        # formatting/range rules, policy thresholds, or invariant schema bounds are exempted.
         labeled_pct_pairs = [
             match.group(1)
             for match in _LABELED_PCT_PAIR_RE.finditer(line)
@@ -391,16 +555,44 @@ def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
         has_observed_pct_snapshot = has_snapshot_cue or len(labeled_pct_pairs) >= 2
         has_procedural_pct_rule = bool(_PROCEDURAL_PCT_RULE_RE.search(line))
         if len(_PERCENT_LITERAL_RE.findall(line)) >= 2 and (
-            has_observed_pct_snapshot or (not has_threshold_ctx and not has_procedural_pct_rule)
+            has_observed_pct_snapshot
+            or (not has_threshold_ctx and not has_procedural_pct_rule and not in_invariant_block)
         ):
-            violations.append(
-                LintViolation(
-                    guard="parametric_rule",
-                    path=rel,
-                    line=line_no,
-                    message="Pinned multi-percentage metric snapshot detected in Guidance Card.",
-                )
+            _emit(line_no, f"Pinned multi-percentage metric snapshot detected in {subject_label}.")
+
+        # Corporate trace entity names are never permitted in rules (even inside Sweep Profiles).
+        if _CORP_ENTITY_NAME_RE.search(line):
+            _emit(line_no, f"Trace entity name detected in {subject_label}.")
+
+        # New M2 checks: pinned LIMIT, date/period, filter literals & concrete entity IDs
+        # (synthetic slice inputs inside Sweep Profile slices are exempted).
+        if not in_sweep_block:
+            if _PINNED_SQL_LIMIT_RE.search(line) and not _POLICY_LIMIT_PREFIX_RE.search(line):
+                _emit(line_no, f"Pinned numeric LIMIT literal detected in {subject_label}.")
+
+            if (
+                _PINNED_ISO_DATE_RE.search(line)
+                or _PINNED_YEAR_MONTH_RE.search(line)
+                or _PINNED_QUARTER_YEAR_RE.search(line)
+                or _PINNED_MONTH_YEAR_RE.search(line)
+                or _PINNED_YEAR_FILTER_RE.search(line)
+            ):
+                _emit(line_no, f"Pinned date or period literal detected in {subject_label}.")
+
+            if (
+                _PINNED_SQL_FILTER_RE.search(line)
+                or _PINNED_YAML_FILTER_RE.search(line)
+                or _PINNED_PROSE_REGION_RE.search(line)
+            ):
+                _emit(line_no, f"Pinned filter literal detected in {subject_label}.")
+
+            prose_entity_match = _PINNED_PROSE_ENTITY_RE.search(line)
+            has_prose_entity = (
+                prose_entity_match is not None
+                and prose_entity_match.group(1) not in _NON_ENTITY_ACRONYMS
             )
+            if _CONCRETE_ENTITY_ID_RE.search(line) or has_prose_entity:
+                _emit(line_no, f"Trace entity name or concrete ID detected in {subject_label}.")
 
         if _RANKED_LIST_LINE_RE.match(line):
             if ranked_streak == 0:
@@ -408,13 +600,9 @@ def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
             ranked_streak += 1
         else:
             if ranked_streak >= 2:
-                violations.append(
-                    LintViolation(
-                        guard="parametric_rule",
-                        path=rel,
-                        line=ranked_start_line,
-                        message="Fixed ranked Top-N entity-value list detected in Guidance Card.",
-                    )
+                _emit(
+                    ranked_start_line,
+                    f"Fixed ranked Top-N entity-value list detected in {subject_label}.",
                 )
             ranked_streak = 0
 
@@ -424,38 +612,92 @@ def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
             pct_entity_streak += 1
         else:
             if pct_entity_streak >= 2:
-                violations.append(
-                    LintViolation(
-                        guard="parametric_rule",
-                        path=rel,
-                        line=pct_entity_start_line,
-                        message=(
-                            "Pinned regional/entity percentage snapshot detected in Guidance Card."
-                        ),
-                    )
+                _emit(
+                    pct_entity_start_line,
+                    f"Pinned regional/entity percentage snapshot detected in {subject_label}.",
                 )
             pct_entity_streak = 0
 
     if ranked_streak >= 2:
-        violations.append(
-            LintViolation(
-                guard="parametric_rule",
-                path=rel,
-                line=ranked_start_line,
-                message="Fixed ranked Top-N entity-value list detected in Guidance Card.",
-            )
+        _emit(
+            ranked_start_line,
+            f"Fixed ranked Top-N entity-value list detected in {subject_label}.",
         )
     if pct_entity_streak >= 2:
-        violations.append(
-            LintViolation(
-                guard="parametric_rule",
-                path=rel,
-                line=pct_entity_start_line,
-                message="Pinned regional/entity percentage snapshot detected in Guidance Card.",
-            )
+        _emit(
+            pct_entity_start_line,
+            f"Pinned regional/entity percentage snapshot detected in {subject_label}.",
         )
 
     return violations
+
+
+def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
+    """Guard 4: reject volatile totals, ranked Top-N answer lists, or pinned snapshots."""
+    rel = card.relative_path or f"guidance/{card.id}.md"
+    return _scan_parametric_text(
+        card.body,
+        rel=rel,
+        severity=LintSeverity.ERROR,
+        line_offset=0,
+        allow_invariant_params=False,
+        allow_sweep_profile=False,
+        subject_label="Guidance Card",
+    )
+
+
+def _scan_parametric_review_note(
+    note: ReviewNote,
+) -> tuple[list[LintViolation], list[LintViolation]]:
+    """Split Guard 4 for Review Notes: warn-only in Section 1, hard-fail in Sections 2-4."""
+    rel = note.relative_path or f"inbox/{note.frontmatter.target_card_id}.md"
+    sec = note.sections
+
+    warnings = _scan_parametric_text(
+        sec.what_went_wrong.content,
+        rel=rel,
+        severity=LintSeverity.WARNING,
+        line_offset=sec.what_went_wrong.content_start_line - 1,
+        allow_invariant_params=False,
+        allow_sweep_profile=False,
+        subject_label="Review Note Section 1",
+    )
+
+    errors: list[LintViolation] = []
+    errors.extend(
+        _scan_parametric_text(
+            sec.general_rule.content,
+            rel=rel,
+            severity=LintSeverity.ERROR,
+            line_offset=sec.general_rule.content_start_line - 1,
+            allow_invariant_params=False,
+            allow_sweep_profile=False,
+            subject_label="Review Note Section 2",
+        )
+    )
+    errors.extend(
+        _scan_parametric_text(
+            sec.property_invariants.content,
+            rel=rel,
+            severity=LintSeverity.ERROR,
+            line_offset=sec.property_invariants.content_start_line - 1,
+            allow_invariant_params=True,
+            allow_sweep_profile=True,
+            subject_label="Review Note Section 3",
+        )
+    )
+    errors.extend(
+        _scan_parametric_text(
+            sec.dynamic_oracle.content,
+            rel=rel,
+            severity=LintSeverity.ERROR,
+            line_offset=sec.dynamic_oracle.content_start_line - 1,
+            allow_invariant_params=False,
+            allow_sweep_profile=True,
+            subject_label="Review Note Section 4",
+        )
+    )
+    return errors, warnings
 
 
 def _scan_cleanroom_and_secrets(
@@ -585,9 +827,11 @@ def lint_vault(
 
     safe_files = _iter_safe_vault_files(root_resolved, escaped_set)
 
-    # Guard 2: Strict schema (extra="forbid") & unique IDs across vault folders
+    # Guard 2: Strict schema (extra="forbid") & unique IDs across vault folders (+ inbox/)
     seen_ids: dict[str, str] = {}
     parsed_cards: list[GuidanceCard] = []
+    parsed_review_notes: list[ReviewNote] = []
+    warnings: list[LintViolation] = []
 
     for file_path in safe_files:
         rel = file_path.relative_to(root_resolved).as_posix()
@@ -595,12 +839,13 @@ def lint_vault(
         if not parts or file_path.suffix.lower() != ".md":
             continue
         folder = parts[0]
-        if folder not in {"guidance", "world", "retros"}:
+        if folder not in {"guidance", "world", "retros", "inbox"}:
             continue
 
+        raw_text = file_path.read_text(encoding="utf-8")
         try:
             fm_data, body = parse_markdown_frontmatter(
-                file_path.read_text(encoding="utf-8"),
+                raw_text,
                 source_label=rel,
             )
         except GuidevaultError as exc:
@@ -611,6 +856,139 @@ def lint_vault(
                     message=exc.message,
                 )
             )
+            continue
+
+        if folder == "inbox":
+            if file_path.is_symlink():
+                violations.append(
+                    LintViolation(
+                        guard="path_fence",
+                        path=rel,
+                        message="Review Note in inbox/ must not be a symlink.",
+                    )
+                )
+            # Guard 1: validate trace_html & source_retro relative paths and symlinks on disk.
+            trace_html_raw = fm_data.get("trace_html")
+            trace_html_path_bad = False
+            if isinstance(trace_html_raw, str):
+                try:
+                    validate_review_note_relpath_on_disk(
+                        root_resolved,
+                        trace_html_raw,
+                        field_name="trace_html",
+                        require_traces_html=True,
+                    )
+                except GuidevaultError as exc:
+                    trace_html_path_bad = True
+                    violations.append(
+                        LintViolation(
+                            guard="path_fence",
+                            path=rel,
+                            message=exc.message,
+                        )
+                    )
+
+            source_retro_raw = fm_data.get("source_retro")
+            source_retro_path_bad = False
+            if isinstance(source_retro_raw, str):
+                try:
+                    validate_review_note_relpath_on_disk(
+                        root_resolved,
+                        source_retro_raw,
+                        field_name="source_retro",
+                        require_traces_html=False,
+                    )
+                except GuidevaultError as exc:
+                    source_retro_path_bad = True
+                    violations.append(
+                        LintViolation(
+                            guard="path_fence",
+                            path=rel,
+                            message=exc.message,
+                        )
+                    )
+
+            fm_for_schema = dict(fm_data)
+            if trace_html_path_bad:
+                fm_for_schema["trace_html"] = None
+            if source_retro_path_bad:
+                fm_for_schema["source_retro"] = None
+
+            try:
+                rn_fm = ReviewNoteFrontmatter.model_validate(fm_for_schema)
+            except ValidationError as exc:
+                violations.append(
+                    LintViolation(
+                        guard="schema_and_ids",
+                        path=rel,
+                        message=f"Invalid Review Note schema: {exc}",
+                    )
+                )
+                continue
+
+            # Check explicit file references (trace_html & path-form source_retro) exist on disk.
+            missing_file_refs = find_missing_review_note_file_refs(root_resolved, rn_fm)
+            for ref_msg in missing_file_refs:
+                if rn_fm.status is GuidanceCardStatus.ACTIVE:
+                    violations.append(
+                        LintViolation(
+                            guard="schema_and_ids",
+                            path=rel,
+                            message=ref_msg,
+                            severity=LintSeverity.ERROR,
+                        )
+                    )
+                else:
+                    warnings.append(
+                        LintViolation(
+                            guard="schema_and_ids",
+                            path=rel,
+                            message=ref_msg,
+                            severity=LintSeverity.WARNING,
+                        )
+                    )
+
+            norm_lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            body_start = 1
+            for idx_line in range(1, len(norm_lines)):
+                if norm_lines[idx_line].strip() == "---":
+                    body_start = idx_line + 2
+                    break
+
+            try:
+                sections = parse_review_note_sections(
+                    body,
+                    source_label=rel,
+                    body_start_line=body_start,
+                )
+            except GuidevaultError as exc:
+                violations.append(
+                    LintViolation(
+                        guard="schema_and_ids",
+                        path=rel,
+                        message=exc.message,
+                    )
+                )
+                continue
+
+            note = ReviewNote(
+                frontmatter=rn_fm,
+                sections=sections,
+                body=body,
+                relative_path=rel,
+            )
+            if rn_fm.status is GuidanceCardStatus.ACTIVE and not note.is_promotion_ready:
+                violations.append(
+                    LintViolation(
+                        guard="schema_and_ids",
+                        path=rel,
+                        message=(
+                            "Active Review Note requires a non-empty General rule (Section 2) "
+                            "and >= 1 Property Invariant (Section 3) or Dynamic Oracle (Section 4)."
+                        ),
+                    )
+                )
+            parsed_review_notes.append(note)
             continue
 
         doc_id: str | None = None
@@ -746,19 +1124,30 @@ def lint_vault(
                     )
                 )
 
-    # Guard 4: Parametric rule scanner (guidance/ cards only)
+    # Guard 4: Parametric rule scanner (guidance/ cards + split severity on inbox/ Review Notes)
     for card in sorted(parsed_cards, key=lambda c: c.id):
         violations.extend(_scan_parametric_card(card))
 
-    # Guard 5: Clean-room & secret scanner (entire vault)
+    for note in sorted(parsed_review_notes, key=lambda n: n.relative_path or ""):
+        note_errors, note_warnings = _scan_parametric_review_note(note)
+        violations.extend(note_errors)
+        warnings.extend(note_warnings)
+
+    # Guard 5: Clean-room & secret scanner (entire vault, including Review Note Section 1)
     violations.extend(_scan_cleanroom_and_secrets(root_resolved, safe_files, extra_denylist))
 
-    ordered = tuple(sorted(violations, key=lambda v: (v.guard, v.path, v.line or 0, v.message)))
-    return LintReport(violations=ordered)
+    ordered_violations = tuple(
+        sorted(violations, key=lambda v: (v.guard, v.path, v.line or 0, v.message))
+    )
+    ordered_warnings = tuple(
+        sorted(warnings, key=lambda v: (v.guard, v.path, v.line or 0, v.message))
+    )
+    return LintReport(violations=ordered_violations, warnings=ordered_warnings)
 
 
 __all__ = [
     "LintReport",
+    "LintSeverity",
     "LintViolation",
     "lint_vault",
 ]

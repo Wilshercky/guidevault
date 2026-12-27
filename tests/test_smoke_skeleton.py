@@ -145,7 +145,6 @@ def test_cli_version_and_milestone_stubs(capsys: pytest.CaptureFixture[str]) -> 
     assert captured.out.strip() == "guidevault 0.1.0"
 
     for subcommand, expected_issue in (
-        ("trace", "#2"),
         ("compile", "#3"),
         ("promote", "#3"),
         ("eval", "#3"),
