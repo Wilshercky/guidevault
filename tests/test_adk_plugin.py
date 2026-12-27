@@ -1,0 +1,392 @@
+"""Offline ADK integration tests for GuidevaultAdkPlugin ahead of tiergate."""
+
+from __future__ import annotations
+
+import asyncio
+import warnings
+from collections.abc import AsyncGenerator
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+from google.adk.agents import LlmAgent
+from google.adk.agents.callback_context import CallbackContext
+from google.adk.apps import App
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.llm_request import LlmRequest
+from google.adk.models.llm_response import LlmResponse
+from google.adk.plugins import BasePlugin
+from google.adk.runners import Runner
+from google.adk.sessions import InMemorySessionService
+from google.genai import types
+from pydantic import PrivateAttr
+from tiergate import Stage
+from tiergate.adapters.adk import TiergateAdkPlugin
+from tiergate.policies import ToolPolicy
+
+from guidevault.adk_plugin import GuidevaultAdkPlugin
+from guidevault.errors import TamperOrUnapprovedError
+from guidevault.models import ApprovalAction
+from guidevault.retriever import GUIDANCE_BLOCK_END, GUIDANCE_BLOCK_START
+from guidevault.vault import append_approval, init_vault, load_guidance_cards
+
+
+def _empty_requests() -> list[LlmRequest]:
+    return []
+
+
+class _OfflineFakeLlm(BaseLlm):
+    """Deterministic offline BaseLlm recording received LlmRequests without network."""
+
+    model: str = "offline-fake-model"
+    _seen_requests: list[LlmRequest] = PrivateAttr(default_factory=_empty_requests)
+    _response_text: str = PrivateAttr(default="OK")
+    _delay_seconds: float = PrivateAttr(default=0.0)
+
+    def __init__(
+        self,
+        *,
+        response_text: str = "OK",
+        delay_seconds: float = 0.0,
+    ) -> None:
+        super().__init__(model="offline-fake-model")
+        self._response_text = response_text
+        self._delay_seconds = delay_seconds
+
+    @property
+    def seen_requests(self) -> list[LlmRequest]:
+        return self._seen_requests
+
+    async def generate_content_async(
+        self,
+        llm_request: LlmRequest,
+        stream: bool = False,
+    ) -> AsyncGenerator[LlmResponse, None]:
+        del stream
+        self._seen_requests.append(llm_request)
+        if self._delay_seconds > 0:
+            await asyncio.sleep(self._delay_seconds)
+        yield LlmResponse(
+            content=types.Content(
+                role="model",
+                parts=[types.Part.from_text(text=self._response_text)],
+            ),
+            turn_complete=True,
+        )
+
+
+class _DownstreamSpyPlugin(BasePlugin):
+    """Downstream sibling plugin verifying GuidevaultAdkPlugin returns None and propagates."""
+
+    def __init__(self) -> None:
+        super().__init__(name="downstream_spy")
+        self.seen_system_instructions: list[str] = []
+
+    async def before_model_callback(
+        self,
+        *,
+        callback_context: CallbackContext,
+        llm_request: LlmRequest,
+    ) -> LlmResponse | None:
+        del callback_context
+        config: Any = getattr(llm_request, "config", None)
+        sys_inst_raw: Any = (
+            getattr(config, "system_instruction", None) if config is not None else None
+        )
+        sys_inst = str(sys_inst_raw) if sys_inst_raw is not None else ""
+        self.seen_system_instructions.append(sys_inst)
+        return None
+
+
+def _setup_approved_vault(tmp_path: Path) -> tuple[Path, Path]:
+    vault = init_vault(tmp_path / "vault")
+    card_path = vault / "guidance" / "net_revenue.md"
+    card_path.write_text(
+        "---\n"
+        "id: card_net_revenue\n"
+        "title: Exclude refunds from net revenue\n"
+        "domain: commerce\n"
+        "tags:\n"
+        "  - revenue\n"
+        "  - refunds\n"
+        "status: active\n"
+        "priority: policy\n"
+        "---\n"
+        "Always exclude refunded orders when computing net revenue.\n",
+        encoding="utf-8",
+    )
+    card = load_guidance_cards(vault)[0]
+    append_approval(
+        vault,
+        card_id=card.id,
+        spec_hash=card.spec_hash,
+        approved_by="sme_reviewer",
+        action=ApprovalAction.APPROVE,
+        note="approved",
+    )
+    return vault, card_path
+
+
+async def test_adk_app_sibling_plugins_inject_guidance_and_keep_session_state_empty(
+    tmp_path: Path,
+) -> None:
+    vault, _ = _setup_approved_vault(tmp_path)
+    fake_llm = _OfflineFakeLlm(response_text="Computed net revenue excluding refunds.")
+    agent_callback_called = False
+
+    def _agent_before_model(
+        callback_context: CallbackContext,
+        llm_request: LlmRequest,
+    ) -> LlmResponse | None:
+        nonlocal agent_callback_called
+        del callback_context, llm_request
+        agent_callback_called = True
+        return None
+
+    agent = LlmAgent(
+        name="analytics_agent",
+        model=fake_llm,
+        instruction="Answer commerce analytics questions.",
+        before_model_callback=_agent_before_model,
+    )
+    guidevault_plugin = GuidevaultAdkPlugin(vault_root=vault)
+    spy_plugin = _DownstreamSpyPlugin()
+    tiergate_adapter = TiergateAdkPlugin(
+        scenario_id="guidevault-m1-test",
+        default_stage=Stage.EXECUTE,
+        policy=ToolPolicy(rules={}),
+    )
+    tiergate_plugin = cast(BasePlugin, tiergate_adapter.as_google_adk_plugin())
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        app = App(
+            name="guidevault_demo_app",
+            root_agent=agent,
+            plugins=[guidevault_plugin, spy_plugin, tiergate_plugin],
+        )
+        session_service = InMemorySessionService()
+        runner = Runner(app=app, session_service=session_service, auto_create_session=True)
+
+    deprecations = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert deprecations == []
+
+    events = [
+        ev
+        async for ev in runner.run_async(
+            user_id="user_1",
+            session_id="sess_1",
+            new_message=types.Content(
+                role="user",
+                parts=[types.Part.from_text(text="How should we compute net revenue?")],
+            ),
+        )
+    ]
+
+    assert len(events) >= 1
+    assert agent_callback_called is True
+    assert len(fake_llm.seen_requests) == 1
+
+    # Downstream sibling plugin AND LLM both received the injected [GUIDEVAULT_GUIDANCE] block.
+    assert len(spy_plugin.seen_system_instructions) == 1
+    injected = spy_plugin.seen_system_instructions[0]
+    assert GUIDANCE_BLOCK_START in injected
+    assert GUIDANCE_BLOCK_END in injected
+    assert "card_net_revenue" in injected
+    assert "Always exclude refunded orders" in injected
+
+    # Verify zero session.state mutation
+    session = await session_service.get_session(
+        app_name="guidevault_demo_app",
+        user_id="user_1",
+        session_id="sess_1",
+    )
+    assert session is not None
+    assert session.state == {}
+
+    # Trace buffered under invocation_id and downstream tiergate completed run summary
+    assert tiergate_adapter.last_summary is not None
+    assert len(tiergate_adapter.last_summary.trace.stages) == 1
+    invocation_ids = guidevault_plugin.list_invocation_ids()
+    assert len(invocation_ids) == 1
+    inv_id = invocation_ids[0]
+    trace_events = guidevault_plugin.get_trace_events(inv_id)
+    assert len(trace_events) >= 1
+    injected_refs = guidevault_plugin.get_injected_cards(inv_id)
+    assert [ref.card_id for ref in injected_refs] == ["card_net_revenue"]
+
+    case_record = guidevault_plugin.get_case_run_record(inv_id, eval_id="eval_m1")
+    assert case_record.eval_id == "eval_m1"
+    assert case_record.invocation_id == inv_id
+    assert case_record.session_state_mutated is False
+    assert case_record.final_response == "Computed net revenue excluding refunds."
+    assert len(guidevault_plugin.pop_trace(inv_id)) >= 1
+    assert guidevault_plugin.get_trace_events(inv_id) == ()
+
+
+async def test_adk_plugin_fails_closed_before_model_on_tampered_active_card(
+    tmp_path: Path,
+) -> None:
+    vault, card_path = _setup_approved_vault(tmp_path)
+    # Tamper with active card on disk after approval
+    card_path.write_text(
+        card_path.read_text(encoding="utf-8") + "\nUnapproved tampered instruction.\n",
+        encoding="utf-8",
+    )
+
+    fake_llm = _OfflineFakeLlm(response_text="Should never run")
+    agent = LlmAgent(name="analytics_agent", model=fake_llm, instruction="Base.")
+    guidevault_plugin = GuidevaultAdkPlugin(vault_root=vault)
+    app = App(name="tamper_test_app", root_agent=agent, plugins=[guidevault_plugin])
+    session_service = InMemorySessionService()
+    runner = Runner(app=app, session_service=session_service, auto_create_session=True)
+
+    with pytest.raises((TamperOrUnapprovedError, RuntimeError)) as exc_info:
+        async for _ in runner.run_async(
+            user_id="user_1",
+            session_id="sess_tamper",
+            new_message=types.Content(
+                role="user",
+                parts=[types.Part.from_text(text="Compute net revenue")],
+            ),
+        ):
+            pass
+
+    assert "TAMPER_OR_UNAPPROVED" in str(exc_info.value)
+    # Model was NEVER called!
+    assert fake_llm.seen_requests == []
+
+
+async def test_adk_plugin_concurrent_traces_isolated_and_secrets_redacted(
+    tmp_path: Path,
+) -> None:
+    vault, _ = _setup_approved_vault(tmp_path)
+    fake_secret = "AI" + "za" + ("B" * 35)
+    fake_llm = _OfflineFakeLlm(
+        response_text=f"Answer mentioning secret {fake_secret} safely redacted.",
+        delay_seconds=0.02,
+    )
+    agent = LlmAgent(name="analytics_agent", model=fake_llm, instruction="Base.")
+    guidevault_plugin = GuidevaultAdkPlugin(vault_root=vault)
+    app = App(name="concurrent_app", root_agent=agent, plugins=[guidevault_plugin])
+    session_service = InMemorySessionService()
+    runner = Runner(app=app, session_service=session_service, auto_create_session=True)
+
+    async def _run_one(session_id: str, prompt: str) -> str:
+        inv_id = ""
+        async for ev in runner.run_async(
+            user_id="user_concurrent",
+            session_id=session_id,
+            new_message=types.Content(role="user", parts=[types.Part.from_text(text=prompt)]),
+        ):
+            inv_id = ev.invocation_id
+        return inv_id
+
+    inv_a, inv_b = await asyncio.gather(
+        _run_one("sess_a", "Compute net revenue for region EMEA"),
+        _run_one("sess_b", "Compute net revenue for region APAC"),
+    )
+    assert inv_a != inv_b
+
+    trace_a = guidevault_plugin.get_trace_events(inv_a)
+    trace_b = guidevault_plugin.get_trace_events(inv_b)
+    assert len(trace_a) >= 1
+    assert len(trace_b) >= 1
+    assert all(ev.invocation_id == inv_a for ev in trace_a)
+    assert all(ev.invocation_id == inv_b for ev in trace_b)
+
+    # Secrets must be redacted in buffered trace records
+    all_texts = [text for ev in (*trace_a, *trace_b) for text in ev.text_parts]
+    assert any("[REDACTED]" in text for text in all_texts)
+    assert all(fake_secret not in text for text in all_texts)
+
+    # Zero session.state mutation for both sessions
+    for sess_id in ("sess_a", "sess_b"):
+        sess = await session_service.get_session(
+            app_name="concurrent_app",
+            user_id="user_concurrent",
+            session_id=sess_id,
+        )
+        assert sess is not None
+        assert sess.state == {}
+
+
+def test_adk_plugin_direct_callback_redacts_dict_secrets(tmp_path: Path) -> None:
+    vault, _ = _setup_approved_vault(tmp_path)
+    plugin = GuidevaultAdkPlugin(vault_root=vault)
+    fake_sk = "sk" + "-" + ("Z" * 24)
+    sample: dict[str, Any] = {
+        "api_key": "super_secret_val",
+        "nested": {"note": f"bearer {fake_sk}", "ok": 42},
+    }
+    redacted = plugin.sanitize_value(sample)
+    assert redacted["api_key"] == "[REDACTED]"
+    assert redacted["nested"]["ok"] == 42
+    assert fake_sk not in str(redacted["nested"]["note"])
+
+
+async def test_adk_plugin_respects_applies_to_and_fails_closed_on_revoked_card(
+    tmp_path: Path,
+) -> None:
+    vault, _ = _setup_approved_vault(tmp_path)
+    other_card = vault / "guidance" / "other_agent.md"
+    other_card.write_text(
+        "---\n"
+        "id: card_support_only\n"
+        "title: Support revenue note\n"
+        "domain: commerce\n"
+        "tags:\n"
+        "  - revenue\n"
+        "status: active\n"
+        'applies_to: "support_agent"\n'
+        "priority: policy\n"
+        "---\n"
+        "Only for support_agent.\n",
+        encoding="utf-8",
+    )
+    support = next(c for c in load_guidance_cards(vault) if c.id == "card_support_only")
+    append_approval(
+        vault,
+        card_id=support.id,
+        spec_hash=support.spec_hash,
+        approved_by="sme_reviewer",
+        action=ApprovalAction.APPROVE,
+        note="approved",
+    )
+
+    fake_llm = _OfflineFakeLlm(response_text="Done")
+    agent = LlmAgent(name="analytics_agent", model=fake_llm, instruction="Base.")
+    plugin = GuidevaultAdkPlugin(vault_root=vault)
+    app = App(name="applies_to_app", root_agent=agent, plugins=[plugin])
+    session_service = InMemorySessionService()
+    runner = Runner(app=app, session_service=session_service, auto_create_session=True)
+
+    async for _ in runner.run_async(
+        user_id="u1",
+        session_id="s1",
+        new_message=types.Content(role="user", parts=[types.Part.from_text(text="revenue")]),
+    ):
+        pass
+
+    inv_id = plugin.list_invocation_ids()[0]
+    assert [ref.card_id for ref in plugin.get_injected_cards(inv_id)] == ["card_net_revenue"]
+
+    # Revoke active card -> fail closed before model runs
+    append_approval(
+        vault,
+        card_id=support.id,
+        spec_hash=support.spec_hash,
+        approved_by="sme_reviewer",
+        action=ApprovalAction.REVOKE,
+        note="revoked",
+    )
+    prior_calls = len(fake_llm.seen_requests)
+    with pytest.raises((TamperOrUnapprovedError, RuntimeError)) as exc_info:
+        async for _ in runner.run_async(
+            user_id="u1",
+            session_id="s2",
+            new_message=types.Content(role="user", parts=[types.Part.from_text(text="revenue")]),
+        ):
+            pass
+    assert "TAMPER_OR_UNAPPROVED" in str(exc_info.value)
+    assert len(fake_llm.seen_requests) == prior_calls

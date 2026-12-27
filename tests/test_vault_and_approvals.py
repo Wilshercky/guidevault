@@ -1,0 +1,361 @@
+"""Tests for Guidance Vault layout, strict models, SHA-256 spec_hash, and approval ledger."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from guidevault.errors import GuidevaultError, TamperOrUnapprovedError
+from guidevault.models import (
+    ApprovalAction,
+    ApprovalRecord,
+    GuidanceCard,
+    GuidanceCardStatus,
+    GuidancePriority,
+    IncidentRetro,
+    WorldFact,
+)
+from guidevault.vault import (
+    APPROVALS_REL_PATH,
+    VAULT_FOLDERS,
+    VAULT_RULES_FILENAME,
+    append_approval,
+    compute_spec_hash,
+    init_vault,
+    latest_approvals,
+    load_approvals,
+    load_guidance_cards,
+    load_incident_retros,
+    load_verified_active_cards,
+    load_world_facts,
+    normalize_markdown_body,
+)
+
+
+def _write_card(
+    vault: Path,
+    filename: str,
+    *,
+    card_id: str = "card_net_revenue",
+    title: str = "Exclude refunded orders",
+    domain: str = "commerce",
+    tags: list[str] | None = None,
+    status: str = "draft",
+    applies_to: str | list[str] | None = None,
+    priority: str | None = None,
+    source_retro: str | None = None,
+    extra_lines: list[str] | None = None,
+    body: str = "Always exclude refunded orders when aggregating net revenue.\n",
+    line_ending: str = "\n",
+) -> Path:
+    tag_list = tags if tags is not None else ["revenue", "refunds"]
+    fm_lines = [
+        "---",
+        f"id: {card_id}",
+        f"title: {title}",
+        f"domain: {domain}",
+        "tags:",
+        *[f"  - {tag}" for tag in tag_list],
+        f"status: {status}",
+    ]
+    if applies_to is not None:
+        if isinstance(applies_to, list):
+            fm_lines.append("applies_to:")
+            fm_lines.extend(f"  - {item}" for item in applies_to)
+        else:
+            fm_lines.append(f'applies_to: "{applies_to}"')
+    if priority is not None:
+        fm_lines.append(f"priority: {priority}")
+    if source_retro is not None:
+        fm_lines.append(f"source_retro: {source_retro}")
+    if extra_lines:
+        fm_lines.extend(extra_lines)
+    fm_lines.append("---")
+    content = line_ending.join(fm_lines) + line_ending + body.replace("\n", line_ending)
+    target = vault / "guidance" / filename
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(content.encode("utf-8"))
+    return target
+
+
+def test_init_vault_creates_six_folders_rules_and_ledger(tmp_path: Path) -> None:
+    vault = init_vault(tmp_path / "vault")
+
+    for folder in VAULT_FOLDERS:
+        assert (vault / folder).is_dir()
+
+    rules_file = vault / VAULT_RULES_FILENAME
+    assert rules_file.is_file()
+    rules_text = rules_file.read_text(encoding="utf-8")
+    assert "GLOSSARY.md" in rules_text
+    assert "inbox/" in rules_text
+    assert "TAMPER_OR_UNAPPROVED" in rules_text
+
+    ledger_file = vault / APPROVALS_REL_PATH
+    assert ledger_file.is_file()
+    assert load_approvals(vault) == ()
+
+
+def test_strict_pydantic_models_freeze_and_forbid_extra() -> None:
+    card = GuidanceCard(
+        id="card_01",
+        title="Net revenue rule",
+        domain="commerce",
+        tags=("revenue", "refunds"),
+        status=GuidanceCardStatus.DRAFT,
+        body="Exclude refunded orders.",
+    )
+    assert card.applies_to == "*"
+    assert card.priority is GuidancePriority.RUNBOOK
+    assert card.source_retro is None
+
+    fact = WorldFact(
+        id="fact_orders_schema",
+        title="Orders table schema",
+        domain="commerce",
+        tags=("schema",),
+        body="Columns: order_id, status, net_amount.",
+    )
+    retro = IncidentRetro(
+        id="retro_001",
+        title="Refunds included in net revenue",
+        domain="commerce",
+        tags=("revenue",),
+        root_cause="Missing status filter.",
+        body="Agent omitted status != 'refunded'.",
+    )
+    rec = ApprovalRecord(
+        card_id="card_01",
+        spec_hash=card.spec_hash,
+        approved_by="reviewer_alice",
+        approved_at_utc="2026-12-27T12:00:00Z",
+        action=ApprovalAction.APPROVE,
+        note="Verified parametric wording.",
+    )
+    assert fact.id == "fact_orders_schema"
+    assert retro.id == "retro_001"
+    assert rec.action is ApprovalAction.APPROVE
+
+    with pytest.raises(ValidationError):
+        GuidanceCard.model_validate(
+            {
+                "id": "card_01",
+                "title": "Bad",
+                "domain": "commerce",
+                "tags": ["revenue"],
+                "status": "draft",
+                "body": "Body",
+                "unknown_key": "nope",
+            }
+        )
+
+    with pytest.raises(ValidationError):
+        card.title = "Mutated"  # type: ignore[misc]
+
+    with pytest.raises(ValidationError):
+        ApprovalRecord.model_validate(
+            {
+                "card_id": "card_01",
+                "spec_hash": "not-a-sha256",
+                "approved_by": "alice",
+                "approved_at_utc": "2026-12-27T12:00:00Z",
+                "action": "approve",
+                "note": "",
+            }
+        )
+
+
+def test_unknown_frontmatter_key_fails_validation(tmp_path: Path) -> None:
+    vault = init_vault(tmp_path / "vault")
+    _write_card(vault, "bad.md", extra_lines=["unexpected_field: 123"])
+    with pytest.raises(GuidevaultError, match=r"unexpected_field|Extra inputs"):
+        load_guidance_cards(vault)
+
+
+def test_spec_hash_canonical_invariance_and_sensitivity() -> None:
+    base = GuidanceCard(
+        id="card_01",
+        title="Original title",
+        domain="commerce",
+        tags=("revenue", "refunds"),
+        status=GuidanceCardStatus.DRAFT,
+        applies_to="*",
+        priority=GuidancePriority.POLICY,
+        source_retro=None,
+        body="Line one.  \r\nLine two.\t\r\n\r\n",
+    )
+    activated_renamed = GuidanceCard(
+        id="card_01",
+        title="Edited human title",
+        domain="commerce",
+        tags=("revenue", "refunds"),
+        status=GuidanceCardStatus.ACTIVE,
+        applies_to="*",
+        priority=GuidancePriority.POLICY,
+        source_retro="retro_001",
+        body="Line one.\nLine two.\n",
+    )
+    assert normalize_markdown_body(base.body) == "Line one.\nLine two."
+    assert compute_spec_hash(base) == compute_spec_hash(activated_renamed)
+    assert len(base.spec_hash) == 64
+
+    mutated_body = activated_renamed.model_copy(update={"body": "Line one.\nLine three.\n"})
+    mutated_domain = activated_renamed.model_copy(update={"domain": "finance"})
+    mutated_tags = activated_renamed.model_copy(update={"tags": ("revenue",)})
+    mutated_applies = activated_renamed.model_copy(update={"applies_to": "sql_agent"})
+    mutated_priority = activated_renamed.model_copy(update={"priority": GuidancePriority.RUNBOOK})
+
+    for mutated in (
+        mutated_body,
+        mutated_domain,
+        mutated_tags,
+        mutated_applies,
+        mutated_priority,
+    ):
+        assert mutated.spec_hash != base.spec_hash
+
+
+def test_approval_ledger_latest_record_authoritative_and_malformed_fails_closed(
+    tmp_path: Path,
+) -> None:
+    vault = init_vault(tmp_path / "vault")
+    _write_card(vault, "rule.md", card_id="card_01", status="active")
+    card = load_guidance_cards(vault)[0]
+
+    rec1 = append_approval(
+        vault,
+        card_id=card.id,
+        spec_hash=card.spec_hash,
+        approved_by="sme_a",
+        action=ApprovalAction.APPROVE,
+        note="initial sign-off",
+    )
+    assert len(load_verified_active_cards(vault)) == 1
+
+    rec2 = append_approval(
+        vault,
+        card_id=card.id,
+        spec_hash=card.spec_hash,
+        approved_by="sme_b",
+        action=ApprovalAction.REVOKE,
+        note="superseded",
+    )
+    assert latest_approvals(load_approvals(vault))[card.id] == rec2
+    assert rec1.action is ApprovalAction.APPROVE
+
+    with pytest.raises(TamperOrUnapprovedError) as revoked_exc:
+        load_verified_active_cards(vault)
+    assert revoked_exc.value.code == "TAMPER_OR_UNAPPROVED"
+    assert "TAMPER_OR_UNAPPROVED" in str(revoked_exc.value)
+
+    append_approval(
+        vault,
+        card_id=card.id,
+        spec_hash=card.spec_hash,
+        approved_by="sme_a",
+        action=ApprovalAction.APPROVE,
+        note="re-approved",
+    )
+    assert len(load_verified_active_cards(vault)) == 1
+
+    ledger_path = vault / APPROVALS_REL_PATH
+    with ledger_path.open("a", encoding="utf-8") as fh:
+        fh.write("{not valid json\n")
+
+    with pytest.raises(TamperOrUnapprovedError):
+        load_approvals(vault)
+
+
+def test_fail_closed_on_missing_or_tampered_active_card_while_ignoring_non_active(
+    tmp_path: Path,
+) -> None:
+    vault = init_vault(tmp_path / "vault")
+    _write_card(vault, "draft_rule.md", card_id="card_draft", status="draft")
+    _write_card(vault, "paused_rule.md", card_id="card_paused", status="paused")
+    _write_card(vault, "retired_rule.md", card_id="card_retired", status="retired")
+    assert load_verified_active_cards(vault) == ()
+
+    card_path = _write_card(vault, "active_rule.md", card_id="card_active", status="active")
+    with pytest.raises(TamperOrUnapprovedError, match="TAMPER_OR_UNAPPROVED"):
+        load_verified_active_cards(vault)
+
+    card = next(c for c in load_guidance_cards(vault) if c.id == "card_active")
+    append_approval(
+        vault,
+        card_id=card.id,
+        spec_hash=card.spec_hash,
+        approved_by="reviewer",
+        action=ApprovalAction.APPROVE,
+        note="approved",
+    )
+    verified = load_verified_active_cards(vault)
+    assert [c.id for c in verified] == ["card_active"]
+
+    # Tamper with active card body on disk -> fail closed loudly!
+    card_path.write_text(
+        card_path.read_text(encoding="utf-8") + "\nTampered unapproved line.\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(TamperOrUnapprovedError, match="TAMPER_OR_UNAPPROVED"):
+        load_verified_active_cards(vault)
+
+
+def test_inbox_never_loaded_at_runtime(tmp_path: Path) -> None:
+    vault = init_vault(tmp_path / "vault")
+    _write_card(vault, "active.md", card_id="card_ok", status="active")
+    card = load_guidance_cards(vault)[0]
+    append_approval(
+        vault,
+        card_id=card.id,
+        spec_hash=card.spec_hash,
+        approved_by="reviewer",
+        action=ApprovalAction.APPROVE,
+        note="ok",
+    )
+    # Write completely broken / unapproved / malformed content into inbox/
+    (vault / "inbox" / "broken_draft.md").write_text(
+        "---\nid: card_ok\nbad_yaml: [unclosed\n---\nNever load this at runtime.\n",
+        encoding="utf-8",
+    )
+
+    verified = load_verified_active_cards(vault)
+    assert [c.id for c in verified] == ["card_ok"]
+    assert load_world_facts(vault) == ()
+    assert load_incident_retros(vault) == ()
+
+
+def test_world_fact_and_incident_retro_loaders(tmp_path: Path) -> None:
+    vault = init_vault(tmp_path / "vault")
+    (vault / "world" / "orders.md").write_text(
+        "---\nid: fact_orders\ntitle: Orders Schema\ndomain: commerce\ntags:\n  - orders\n---\n"
+        "Orders table contains status and net_amount.\n",
+        encoding="utf-8",
+    )
+    (vault / "retros" / "retro_001.md").write_text(
+        "---\nid: retro_001\ntitle: Refund mismatch\ndomain: commerce\ntags:\n  - refunds\n"
+        "root_cause: Missing status filter\n---\n"
+        "Sanitized post-mortem details.\n",
+        encoding="utf-8",
+    )
+
+    facts = load_world_facts(vault)
+    retros = load_incident_retros(vault)
+    assert len(facts) == 1
+    assert facts[0].id == "fact_orders"
+    assert len(retros) == 1
+    assert retros[0].id == "retro_001"
+
+
+def test_symlink_escaping_vault_fails_closed(tmp_path: Path) -> None:
+    vault = init_vault(tmp_path / "vault")
+    outside = tmp_path / "outside.md"
+    outside.write_text(
+        "---\nid: evil\ntitle: Outside\ndomain: commerce\ntags: [x]\nstatus: draft\n---\nBody\n",
+        encoding="utf-8",
+    )
+    (vault / "guidance" / "escape.md").symlink_to(outside)
+
+    with pytest.raises(GuidevaultError, match="Path fence"):
+        load_guidance_cards(vault)

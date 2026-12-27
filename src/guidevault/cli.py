@@ -1,23 +1,125 @@
-"""Thin argparse CLI skeleton for guidevault."""
+"""CLI entry point for guidevault."""
 
 from __future__ import annotations
 
 import argparse
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from guidevault import __version__
-from guidevault.models import EvalExitCode
+from guidevault.errors import GuidevaultError
+from guidevault.lint import lint_vault
+from guidevault.models import ApprovalAction, EvalExitCode, GuidanceCard
+from guidevault.vault import (
+    append_approval,
+    ensure_within_vault,
+    init_vault,
+    latest_approvals,
+    load_approvals,
+    load_guidance_card_file,
+    load_guidance_cards,
+)
 
-_MILESTONE_REFERENCES: dict[str, str] = {
-    "lint": "issue #1 (M1 / T4: Guidance Vault & lint guards)",
-    "approve": "issue #1 (M1 / T4: Approval Record ledger)",
-    "revoke": "issue #1 (M1 / T4: Approval Record revocation)",
+_MILESTONE_STUBS: dict[str, str] = {
     "trace": "issue #2 (M2 / T5: trace capture & Review Note seeder)",
     "compile": "issue #3 (M3 / T6: Review Note compiler)",
     "promote": "issue #3 (M3 / T6: human-gated Review Note promotion)",
     "eval": "issues #3 and #4 (M3 / T6 & M4 / T7: check & Domain Pack evaluator)",
 }
+
+
+def _resolve_card(vault_root: Path, card_ref: str) -> GuidanceCard | None:
+    """Resolve a Guidance Card by id or file path strictly inside <vault-root>/guidance/."""
+    guidance_root = vault_root / "guidance"
+    candidate = Path(card_ref)
+    if candidate.is_absolute():
+        if candidate.is_file():
+            ensure_within_vault(guidance_root, candidate)
+            return load_guidance_card_file(vault_root, candidate)
+    else:
+        rel_candidate = vault_root / candidate
+        if rel_candidate.is_file():
+            ensure_within_vault(guidance_root, rel_candidate)
+            return load_guidance_card_file(vault_root, rel_candidate)
+
+    for card in load_guidance_cards(vault_root):
+        if card.id == card_ref:
+            return card
+    return None
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    vault_root = Path(args.vault)
+    created = init_vault(vault_root, overwrite_rules=bool(args.overwrite_rules))
+    print(f"Initialized Guidance Vault at {created}")
+    return int(EvalExitCode.PASS)
+
+
+def _cmd_approve_or_revoke(args: argparse.Namespace, *, action: ApprovalAction) -> int:
+    vault_root = Path(args.vault)
+    card_ref: str = args.card
+    reviewer: str = args.by
+    note: str = args.note
+
+    try:
+        card = _resolve_card(vault_root, card_ref)
+        if card is not None:
+            card_id = card.id
+            spec_hash = card.spec_hash
+        elif action is ApprovalAction.REVOKE:
+            approvals = latest_approvals(load_approvals(vault_root))
+            existing = approvals.get(card_ref)
+            if existing is None:
+                print(
+                    f"Cannot revoke {card_ref!r}: card file and prior Approval Record not found.",
+                    file=sys.stderr,
+                )
+                return int(EvalExitCode.ERROR)
+            card_id = existing.card_id
+            spec_hash = existing.spec_hash
+        else:
+            print(
+                f"Cannot approve {card_ref!r}: Guidance Card not found in "
+                f"{vault_root / 'guidance'}.",
+                file=sys.stderr,
+            )
+            return int(EvalExitCode.ERROR)
+
+        record = append_approval(
+            vault_root,
+            card_id=card_id,
+            spec_hash=spec_hash,
+            approved_by=reviewer,
+            action=action,
+            note=note,
+        )
+    except (GuidevaultError, OSError, ValueError) as exc:
+        print(f"guidevault {action} failed: {exc}", file=sys.stderr)
+        return int(EvalExitCode.ERROR)
+
+    print(
+        f"Recorded {record.action} for {record.card_id} "
+        f"(spec_hash={record.spec_hash}, by={record.approved_by}, at={record.approved_at_utc})"
+    )
+    return int(EvalExitCode.PASS)
+
+
+def _cmd_lint(args: argparse.Namespace) -> int:
+    vault_arg: str = args.vault_opt or args.vault_pos or "."
+    extra_denylist: list[str] = list(args.denylist or [])
+    report = lint_vault(Path(vault_arg), extra_denylist=extra_denylist)
+    if not report.ok:
+        for violation in report.violations:
+            print(violation.format_diagnostic(), file=sys.stderr)
+        print(
+            f"guidevault lint: FAIL ({len(report.violations)} violation(s))",
+            file=sys.stderr,
+        )
+        return int(EvalExitCode.FAIL)
+
+    print("guidevault lint: PASS (0 violations across all 5 fail-closed guards)")
+    return int(EvalExitCode.PASS)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -32,8 +134,91 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print the guidevault version and exit.",
     )
     subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
-    for command, milestone in _MILESTONE_REFERENCES.items():
+
+    init_parser = subparsers.add_parser(
+        "init",
+        help="Initialize the canonical 6-folder Guidance Vault layout.",
+    )
+    init_parser.add_argument(
+        "vault",
+        nargs="?",
+        default=".",
+        help="Target Guidance Vault root directory (default: current directory).",
+    )
+    init_parser.add_argument(
+        "--overwrite-rules",
+        action="store_true",
+        help="Overwrite existing VAULT-RULES.md if present.",
+    )
+
+    approve_parser = subparsers.add_parser(
+        "approve",
+        help="Append an approve Approval Record for a Guidance Card.",
+    )
+    approve_parser.add_argument("card", help="Guidance Card id or file path.")
+    approve_parser.add_argument(
+        "--vault",
+        default=".",
+        help="Guidance Vault root directory (default: current directory).",
+    )
+    approve_parser.add_argument(
+        "--by",
+        required=True,
+        help="Human reviewer identifier.",
+    )
+    approve_parser.add_argument(
+        "--note",
+        default="",
+        help="Optional reviewer sign-off note.",
+    )
+
+    revoke_parser = subparsers.add_parser(
+        "revoke",
+        help="Append a revoke Approval Record for a Guidance Card.",
+    )
+    revoke_parser.add_argument("card", help="Guidance Card id or file path.")
+    revoke_parser.add_argument(
+        "--vault",
+        default=".",
+        help="Guidance Vault root directory (default: current directory).",
+    )
+    revoke_parser.add_argument(
+        "--by",
+        required=True,
+        help="Human reviewer identifier.",
+    )
+    revoke_parser.add_argument(
+        "--note",
+        default="",
+        help="Optional revocation note.",
+    )
+
+    lint_parser = subparsers.add_parser(
+        "lint",
+        help="Run all 5 fail-closed Guidance Vault lint guards.",
+    )
+    lint_parser.add_argument(
+        "vault_pos",
+        nargs="?",
+        default=None,
+        help="Guidance Vault root directory (default: current directory).",
+    )
+    lint_parser.add_argument(
+        "--vault",
+        dest="vault_opt",
+        default=None,
+        help="Guidance Vault root directory (overrides positional argument).",
+    )
+    lint_parser.add_argument(
+        "--denylist",
+        action="append",
+        default=[],
+        help="Additional clean-room denylist term (repeatable).",
+    )
+
+    for command, milestone in _MILESTONE_STUBS.items():
         subparsers.add_parser(command, help=f"Scheduled in {milestone}.")
+
     return parser
 
 
@@ -51,7 +236,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return int(EvalExitCode.PASS)
 
-    milestone = _MILESTONE_REFERENCES[command]
+    if command == "init":
+        return _cmd_init(args)
+    if command == "approve":
+        return _cmd_approve_or_revoke(args, action=ApprovalAction.APPROVE)
+    if command == "revoke":
+        return _cmd_approve_or_revoke(args, action=ApprovalAction.REVOKE)
+    if command == "lint":
+        return _cmd_lint(args)
+
+    milestone = _MILESTONE_STUBS[command]
     print(
         f"guidevault {command!r} is not implemented in the v0.1.0 bootstrap skeleton; "
         f"tracked in {milestone}.",
