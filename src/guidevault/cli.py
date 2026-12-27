@@ -31,19 +31,20 @@ _MILESTONE_STUBS: dict[str, str] = {
 
 def _resolve_card(vault_root: Path, card_ref: str) -> GuidanceCard | None:
     """Resolve a Guidance Card by id or file path strictly inside <vault-root>/guidance/."""
-    guidance_root = vault_root / "guidance"
+    root_resolved = vault_root.resolve()
+    guidance_root = root_resolved / "guidance"
     candidate = Path(card_ref)
     if candidate.is_absolute():
-        if candidate.is_file():
+        if candidate.is_file() or candidate.is_symlink():
             ensure_within_vault(guidance_root, candidate)
-            return load_guidance_card_file(vault_root, candidate)
+            return load_guidance_card_file(root_resolved, candidate)
     else:
-        rel_candidate = vault_root / candidate
-        if rel_candidate.is_file():
+        rel_candidate = root_resolved / candidate
+        if rel_candidate.is_file() or rel_candidate.is_symlink():
             ensure_within_vault(guidance_root, rel_candidate)
-            return load_guidance_card_file(vault_root, rel_candidate)
+            return load_guidance_card_file(root_resolved, rel_candidate)
 
-    for card in load_guidance_cards(vault_root):
+    for card in load_guidance_cards(root_resolved):
         if card.id == card_ref:
             return card
     return None
@@ -57,10 +58,11 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_approve_or_revoke(args: argparse.Namespace, *, action: ApprovalAction) -> int:
-    vault_root = Path(args.vault)
+    vault_root = Path(args.vault).resolve()
     card_ref: str = args.card
     reviewer: str = args.by
     note: str = args.note
+    extra_denylist: list[str] = list(getattr(args, "denylist", None) or [])
 
     try:
         card = _resolve_card(vault_root, card_ref)
@@ -85,6 +87,22 @@ def _cmd_approve_or_revoke(args: argparse.Namespace, *, action: ApprovalAction) 
                 file=sys.stderr,
             )
             return int(EvalExitCode.ERROR)
+
+        if action is ApprovalAction.APPROVE:
+            report = lint_vault(
+                vault_root,
+                extra_denylist=extra_denylist,
+                ignore_pending_approval_for=card_id,
+            )
+            if not report.ok:
+                for violation in report.violations:
+                    print(violation.format_diagnostic(), file=sys.stderr)
+                print(
+                    f"guidevault approve: REFUSED ({len(report.violations)} lint violation(s)); "
+                    "state/approvals.jsonl not modified.",
+                    file=sys.stderr,
+                )
+                return int(EvalExitCode.FAIL)
 
         record = append_approval(
             vault_root,
@@ -170,6 +188,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--note",
         default="",
         help="Optional reviewer sign-off note.",
+    )
+    approve_parser.add_argument(
+        "--denylist",
+        action="append",
+        default=[],
+        help="Additional clean-room denylist term (repeatable).",
     )
 
     revoke_parser = subparsers.add_parser(

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import copy
 import re
 import threading
+from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -26,6 +28,8 @@ from guidevault.vault import load_verified_active_cards
 
 _REDACTED = "[REDACTED]"
 _MAX_SANITIZE_DEPTH = 64
+DEFAULT_MAX_INVOCATIONS = 1000
+DEFAULT_MAX_EVENTS_PER_INVOCATION = 500
 _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
     "api_key",
     "apikey",
@@ -123,20 +127,39 @@ class GuidevaultAdkPlugin(BasePlugin):
         top_k: int = DEFAULT_TOP_K,
         char_budget: int = DEFAULT_CHAR_BUDGET,
         extra_denylist: Sequence[str] = (),
+        max_invocations: int = DEFAULT_MAX_INVOCATIONS,
+        max_events_per_invocation: int = DEFAULT_MAX_EVENTS_PER_INVOCATION,
     ) -> None:
+        if max_invocations < 1:
+            raise ValueError("max_invocations must be >= 1.")
+        if max_events_per_invocation < 1:
+            raise ValueError("max_events_per_invocation must be >= 1.")
         super().__init__(name=name)
         self._vault_root = Path(vault_root)
         self._top_k = top_k
         self._char_budget = char_budget
+        self._max_invocations = max_invocations
+        self._max_events_per_invocation = max_events_per_invocation
         self._extra_denylist_patterns: tuple[re.Pattern[str], ...] = tuple(
             re.compile(re.escape(term.strip()), re.IGNORECASE)
             for term in extra_denylist
             if term.strip()
         )
         self._lock = threading.Lock()
-        self._traces: dict[str, list[SanitizedTraceEvent]] = {}
+        self._invocation_order: OrderedDict[str, None] = OrderedDict()
+        self._traces: dict[str, deque[SanitizedTraceEvent]] = {}
         self._injected_cards: dict[str, list[InjectedCardRef]] = {}
         self._user_prompts: dict[str, str] = {}
+
+    def _register_invocation_locked(self, invocation_id: str) -> None:
+        """Track invocation_id in FIFO insertion order and evict oldest if over capacity."""
+        if invocation_id not in self._invocation_order:
+            self._invocation_order[invocation_id] = None
+            while len(self._invocation_order) > self._max_invocations:
+                evicted_id, _ = self._invocation_order.popitem(last=False)
+                self._traces.pop(evicted_id, None)
+                self._injected_cards.pop(evicted_id, None)
+                self._user_prompts.pop(evicted_id, None)
 
     def sanitize_text(self, text: str) -> str:
         """Redact secrets, tokens, home paths, and configured denylist terms."""
@@ -205,6 +228,7 @@ class GuidevaultAdkPlugin(BasePlugin):
                 for match in result.matches
             ]
             with self._lock:
+                self._register_invocation_locked(invocation_id)
                 self._user_prompts.setdefault(invocation_id, sanitized_prompt)
                 existing = self._injected_cards.setdefault(invocation_id, [])
                 existing_keys = {(ref.card_id, ref.spec_hash) for ref in existing}
@@ -267,39 +291,54 @@ class GuidevaultAdkPlugin(BasePlugin):
             author=str(getattr(event, "author", "")),
             timestamp=timestamp,
             text_parts=tuple(text_parts),
-            tool_calls=tuple(tool_calls),
-            tool_responses=tuple(tool_responses),
+            tool_calls=tuple(copy.deepcopy(tool_calls)),
+            tool_responses=tuple(copy.deepcopy(tool_responses)),
             is_final_response=is_final,
         )
 
         with self._lock:
-            self._traces.setdefault(invocation_id, []).append(trace_event)
+            self._register_invocation_locked(invocation_id)
+            bucket = self._traces.get(invocation_id)
+            if bucket is None:
+                bucket = deque[SanitizedTraceEvent](maxlen=self._max_events_per_invocation)
+                self._traces[invocation_id] = bucket
+            bucket.append(trace_event)
 
         return None
 
-    def list_invocation_ids(self) -> tuple[str, ...]:
-        """Return sorted invocation IDs currently buffered."""
+    async def close(self) -> None:
+        """Release all buffered trace state on runner/plugin shutdown."""
         with self._lock:
-            keys = set(self._traces) | set(self._injected_cards)
-        return tuple(sorted(keys))
+            self._invocation_order.clear()
+            self._traces.clear()
+            self._injected_cards.clear()
+            self._user_prompts.clear()
+
+    def list_invocation_ids(self) -> tuple[str, ...]:
+        """Return retained invocation IDs in FIFO insertion order."""
+        with self._lock:
+            return tuple(self._invocation_order.keys())
 
     def get_trace_events(self, invocation_id: str) -> tuple[SanitizedTraceEvent, ...]:
-        """Return buffered sanitized trace events for a specific invocation_id."""
+        """Return defensive copies of buffered sanitized trace events for invocation_id."""
         with self._lock:
-            return tuple(self._traces.get(invocation_id, ()))
+            events = list(self._traces.get(invocation_id, ()))
+        return tuple(ev.model_copy(deep=True) for ev in events)
 
     def get_injected_cards(self, invocation_id: str) -> tuple[InjectedCardRef, ...]:
         """Return Guidance Card references injected during a specific invocation_id."""
         with self._lock:
-            return tuple(self._injected_cards.get(invocation_id, ()))
+            refs = list(self._injected_cards.get(invocation_id, ()))
+        return tuple(ref.model_copy(deep=True) for ref in refs)
 
     def pop_trace(self, invocation_id: str) -> tuple[SanitizedTraceEvent, ...]:
-        """Remove and return buffered trace records for a specific invocation_id."""
+        """Remove and return defensive copies of buffered trace records for invocation_id."""
         with self._lock:
-            events = tuple(self._traces.pop(invocation_id, ()))
+            self._invocation_order.pop(invocation_id, None)
+            events = list(self._traces.pop(invocation_id, ()))
             self._injected_cards.pop(invocation_id, None)
             self._user_prompts.pop(invocation_id, None)
-        return events
+        return tuple(ev.model_copy(deep=True) for ev in events)
 
     def get_case_run_record(
         self,
@@ -307,14 +346,16 @@ class GuidevaultAdkPlugin(BasePlugin):
         *,
         eval_id: str = "",
     ) -> CaseRunRecord:
-        """Build a normalized CaseRunRecord from buffered sanitized trace data."""
+        """Build a normalized CaseRunRecord with defensive copies of buffered trace data."""
         with self._lock:
-            events = tuple(self._traces.get(invocation_id, ()))
-            injected = tuple(self._injected_cards.get(invocation_id, ()))
+            events = tuple(ev.model_copy(deep=True) for ev in self._traces.get(invocation_id, ()))
+            injected = tuple(
+                ref.model_copy(deep=True) for ref in self._injected_cards.get(invocation_id, ())
+            )
             prompt = self._user_prompts.get(invocation_id, "")
 
-        tool_calls = tuple(call for ev in events for call in ev.tool_calls)
-        tool_responses = tuple(resp for ev in events for resp in ev.tool_responses)
+        tool_calls = tuple(copy.deepcopy(call) for ev in events for call in ev.tool_calls)
+        tool_responses = tuple(copy.deepcopy(resp) for ev in events for resp in ev.tool_responses)
         final_texts = [
             "\n".join(ev.text_parts) for ev in events if ev.is_final_response and ev.text_parts
         ]

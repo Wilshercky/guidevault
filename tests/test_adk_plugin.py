@@ -390,3 +390,101 @@ async def test_adk_plugin_respects_applies_to_and_fails_closed_on_revoked_card(
             pass
     assert "TAMPER_OR_UNAPPROVED" in str(exc_info.value)
     assert len(fake_llm.seen_requests) == prior_calls
+
+
+async def test_b3_bounded_fifo_trace_retention_close_and_mutation_isolation(
+    tmp_path: Path,
+) -> None:
+    from google.adk.events import Event
+
+    vault, _ = _setup_approved_vault(tmp_path)
+    plugin = GuidevaultAdkPlugin(
+        vault_root=vault,
+        max_invocations=2,
+        max_events_per_invocation=2,
+    )
+
+    class _DummyCtx:
+        def __init__(self, invocation_id: str) -> None:
+            self.invocation_id = invocation_id
+
+    def _make_tool_event(inv_id: str, event_id: str, tag: str) -> Event:
+        return Event(
+            invocation_id=inv_id,
+            id=event_id,
+            author="analytics_agent",
+            content=types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            name="run_query",
+                            args={"nested": {"tag": tag}},
+                        )
+                    )
+                ],
+            ),
+        )
+
+    # Emit 3 events for inv_1 -> FIFO cap of 2 keeps evt_2 and evt_3
+    for idx in (1, 2, 3):
+        await plugin.on_event_callback(
+            invocation_context=cast(Any, _DummyCtx("inv_1")),
+            event=_make_tool_event("inv_1", f"evt_{idx}", f"tag_{idx}"),
+        )
+    inv1_events = plugin.get_trace_events("inv_1")
+    assert [ev.event_id for ev in inv1_events] == ["evt_2", "evt_3"]
+
+    # Mutating returned nested tool argument dict MUST NOT mutate stored trace
+    inv1_events[0].tool_calls[0]["args"]["nested"]["tag"] = "CORRUPTED"
+    refetched = plugin.get_trace_events("inv_1")
+    assert refetched[0].tool_calls[0]["args"]["nested"]["tag"] == "tag_2"
+
+    record = plugin.get_case_run_record("inv_1")
+    record.tool_calls[0]["args"]["nested"]["tag"] = "CORRUPTED_2"
+    assert plugin.get_trace_events("inv_1")[0].tool_calls[0]["args"]["nested"]["tag"] == "tag_2"
+
+    # Emit inv_2 and inv_3 -> max_invocations=2 evicts inv_1 (FIFO)
+    await plugin.on_event_callback(
+        invocation_context=cast(Any, _DummyCtx("inv_2")),
+        event=_make_tool_event("inv_2", "evt_a", "a"),
+    )
+    await plugin.on_event_callback(
+        invocation_context=cast(Any, _DummyCtx("inv_3")),
+        event=_make_tool_event("inv_3", "evt_b", "b"),
+    )
+    assert plugin.list_invocation_ids() == ("inv_2", "inv_3")
+    assert plugin.get_trace_events("inv_1") == ()
+
+    # close() clears all retained buffers
+    await plugin.close()
+    assert plugin.list_invocation_ids() == ()
+    assert plugin.get_trace_events("inv_2") == ()
+    assert plugin.get_trace_events("inv_3") == ()
+
+
+def test_n1_guidevault_package_imports_without_google_adk() -> None:
+    import subprocess
+    import sys
+
+    code = (
+        "import importlib.abc, sys\n"
+        "class _BlockAdk(importlib.abc.MetaPathFinder):\n"
+        "    def find_spec(self, fullname, path, target=None):\n"
+        "        if fullname == 'google.adk' or fullname.startswith('google.adk.'):\n"
+        "            raise ModuleNotFoundError('google.adk blocked in test')\n"
+        "        return None\n"
+        "sys.meta_path.insert(0, _BlockAdk())\n"
+        "import guidevault\n"
+        "assert 'google.adk' not in sys.modules\n"
+        "assert guidevault.GuidanceCard is not None\n"
+        "assert guidevault.lint_vault is not None\n"
+        "assert guidevault.retrieve_guidance is not None\n"
+    )
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr

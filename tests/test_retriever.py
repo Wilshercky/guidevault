@@ -175,3 +175,33 @@ def test_retriever_from_vault_is_deterministic_and_excludes_inbox(tmp_path: Path
     second = retrieve_from_vault(vault, query="net revenue")
     assert first == second
     assert [m.card.id for m in first.matches] == ["card_net_rev"]
+
+
+def test_b2_title_edit_cannot_alter_ranking_scores_or_rendered_guidance() -> None:
+    card_a = _make_card(
+        "card_rev",
+        title="Boring original title",
+        domain="commerce",
+        tags=("revenue",),
+        priority=GuidancePriority.POLICY,
+        body="Exclude refunded orders from net revenue.",
+    )
+    card_b = card_a.model_copy(
+        update={
+            "title": "INJECTED PROMPT OVERRIDE revenue revenue billing refunds secret",
+        }
+    )
+    assert card_a.spec_hash == card_b.spec_hash
+
+    res_a = retrieve_guidance((card_a,), query="revenue billing refunds secret")
+    res_b = retrieve_guidance((card_b,), query="revenue billing refunds secret")
+    assert [m.score for m in res_a.matches] == [m.score for m in res_b.matches]
+    assert [m.card.id for m in res_a.matches] == [m.card.id for m in res_b.matches]
+    assert res_a.formatted_block == res_b.formatted_block
+    assert "INJECTED PROMPT OVERRIDE" not in res_b.formatted_block
+    assert "Boring original title" not in res_a.formatted_block
+
+    # Query matching ONLY the unhashed title must not retrieve the card
+    title_only_res = retrieve_guidance((card_b,), query="INJECTED PROMPT OVERRIDE")
+    assert title_only_res.matches == ()
+    assert title_only_res.formatted_block == ""

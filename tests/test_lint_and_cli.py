@@ -381,3 +381,165 @@ def test_lint_flags_malformed_ledger_db_blob_env_and_source_retro_traversal(
     assert "path_fence" in guards
     assert "approval_integrity" in guards
     assert "cleanroom_and_secrets" in guards
+
+
+def test_b4_approve_refuses_cards_failing_lint_guards_without_modifying_ledger(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Volatile total / pinned snapshot
+    vault_param = init_vault(tmp_path / "vault_param")
+    _write_valid_card(
+        vault_param,
+        "bad_total.md",
+        card_id="card_bad_total",
+        status="draft",
+        body="Total Q3 revenue was $48,200.\n",
+    )
+    assert cli_main(
+        ["approve", "card_bad_total", "--vault", str(vault_param), "--by", "reviewer"]
+    ) == int(EvalExitCode.FAIL)
+    assert "parametric_rule" in capsys.readouterr().err
+    assert (vault_param / "state" / "approvals.jsonl").read_text(encoding="utf-8") == ""
+
+    # 2. Secret violation
+    vault_sec = init_vault(tmp_path / "vault_sec")
+    fake_sk = "sk" + "-" + ("Q" * 24)
+    _write_valid_card(
+        vault_sec,
+        "bad_secret.md",
+        card_id="card_bad_secret",
+        status="draft",
+        body=f"Never leak {fake_sk} in answers.\n",
+    )
+    assert cli_main(
+        ["approve", "card_bad_secret", "--vault", str(vault_sec), "--by", "reviewer"]
+    ) == int(EvalExitCode.FAIL)
+    assert "cleanroom_and_secrets" in capsys.readouterr().err
+    assert (vault_sec / "state" / "approvals.jsonl").read_text(encoding="utf-8") == ""
+
+    # 3. Duplicate ID across world/ and guidance/
+    vault_dup = init_vault(tmp_path / "vault_dup")
+    _write_valid_card(vault_dup, "rule.md", card_id="dup_id", status="draft")
+    (vault_dup / "world" / "fact.md").write_text(
+        "---\nid: dup_id\ntitle: World Fact\ndomain: commerce\n---\nFact.\n",
+        encoding="utf-8",
+    )
+    assert cli_main(["approve", "dup_id", "--vault", str(vault_dup), "--by", "reviewer"]) == int(
+        EvalExitCode.FAIL
+    )
+    assert "schema_and_ids" in capsys.readouterr().err
+    assert (vault_dup / "state" / "approvals.jsonl").read_text(encoding="utf-8") == ""
+
+
+@pytest.mark.parametrize(
+    ("label", "good_body"),
+    [
+        (
+            "comma-currency-shipping-threshold",
+            "Apply the $1,000 shipping threshold before computing expedited delivery charges.\n",
+        ),
+        (
+            "comma-currency-approval-bound",
+            "Orders >= $1,000 require approval from a finance reviewer.\n",
+        ),
+        (
+            "policy-tier-threshold-table",
+            "| tier | threshold_usd | sla_hours |\n"
+            "| --- | --- | --- |\n"
+            "| standard | 1,000 | 48 |\n"
+            "| enterprise | 10,000 | 4 |\n",
+        ),
+        (
+            "sla-limits-table",
+            "| severity | response_sla_minutes | max_retries |\n"
+            "| --- | --- | --- |\n"
+            "| high | 15 | 3 |\n"
+            "| low | 120 | 1 |\n",
+        ),
+    ],
+)
+def test_n2_parametric_scanner_allows_policy_thresholds_and_tier_tables(
+    tmp_path: Path,
+    label: str,
+    good_body: str,
+) -> None:
+    vault = init_vault(tmp_path / f"vault_n2_ok_{label}")
+    _write_valid_card(vault, "good.md", card_id="card_good", status="draft", body=good_body)
+    report = lint_vault(vault)
+    assert report.ok is True, f"False positive for {label}: {report.violations}"
+
+
+@pytest.mark.parametrize(
+    ("label", "bad_body"),
+    [
+        (
+            "volatile-q3-revenue",
+            "Total Q3 revenue was $48,200.\n",
+        ),
+        (
+            "ranked-em-dash-list",
+            "1. Acme Corp \u2014 $48,200\n2. Globex Inc \u2014 $31,400\n",
+        ),
+        (
+            "pinned-entity-metric-table",
+            "| customer | total_revenue |\n"
+            "| --- | --- |\n"
+            "| Acme Corp | $48,200 |\n"
+            "| Globex Inc | $31,400 |\n",
+        ),
+    ],
+)
+def test_n2_parametric_scanner_still_rejects_volatile_totals_and_snapshots(
+    tmp_path: Path,
+    label: str,
+    bad_body: str,
+) -> None:
+    vault = init_vault(tmp_path / f"vault_n2_bad_{label}")
+    _write_valid_card(vault, "bad.md", card_id="card_bad", status="draft", body=bad_body)
+    report = lint_vault(vault)
+    assert report.ok is False, f"Expected violation for {label}"
+    assert any(v.guard == "parametric_rule" for v in report.violations)
+
+
+def test_n3_relative_vault_root_with_absolute_card_path_and_escaping_symlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault = init_vault(tmp_path / "rel_vault")
+    card_path = _write_valid_card(vault, "rule.md", card_id="card_rel", status="active")
+    outside = tmp_path / "outside_card.md"
+    outside.write_text(card_path.read_text(encoding="utf-8"), encoding="utf-8")
+    escaping_link = vault / "guidance" / "escape_link.md"
+    escaping_link.symlink_to(outside)
+
+    monkeypatch.chdir(tmp_path)
+    # Escaping symlink must still be rejected even with relative vault + absolute path
+    assert cli_main(
+        [
+            "approve",
+            str(escaping_link.absolute()),
+            "--vault",
+            "rel_vault",
+            "--by",
+            "reviewer",
+        ]
+    ) == int(EvalExitCode.ERROR)
+    assert "Path fence" in capsys.readouterr().err
+
+    # Remove escaping symlink so lint guards pass, then approve using relative vault + abs card
+    escaping_link.unlink()
+    assert cli_main(
+        [
+            "approve",
+            str(card_path.resolve()),
+            "--vault",
+            "rel_vault",
+            "--by",
+            "reviewer",
+            "--note",
+            "abs path ok",
+        ]
+    ) == int(EvalExitCode.PASS)
+    assert "card_rel" in capsys.readouterr().out

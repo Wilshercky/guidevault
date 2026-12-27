@@ -61,7 +61,9 @@ def normalize_markdown_body(body: str) -> str:
     """Normalize Markdown body to LF line endings with trailing whitespace trimmed."""
     lf = body.replace("\r\n", "\n").replace("\r", "\n")
     lines = [line.rstrip() for line in lf.split("\n")]
-    return "\n".join(lines).strip()
+    while lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines)
 
 
 def compute_card_spec_hash(

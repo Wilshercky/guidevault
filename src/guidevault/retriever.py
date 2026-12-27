@@ -91,8 +91,9 @@ def _priority_rank(priority: GuidancePriority) -> int:
 
 
 def _format_card_entry(card: GuidanceCard) -> str:
+    # Render strictly spec_hash-covered fields (never unhashed human display title).
     body = normalize_markdown_body(card.body)
-    return f"- [{card.priority}] {card.id} ({card.title}): {body}"
+    return f"- [{card.priority}] {card.id}: {body}"
 
 
 def retrieve_guidance(
@@ -121,15 +122,13 @@ def retrieve_guidance(
     unique_query_tokens = tuple(dict.fromkeys(query_tokens))
     query_lower = query.lower()
 
-    # Build tokenized corpus over eligible active cards for BM25-lite
+    # Build tokenized corpus strictly over spec_hash-covered semantic fields (never unhashed title)
     doc_counters: list[Counter[str]] = []
     doc_lengths: list[int] = []
     df_counts: Counter[str] = Counter()
 
     for card in eligible:
-        doc_text = " ".join(
-            [card.title, card.domain, *card.tags, normalize_markdown_body(card.body)]
-        )
+        doc_text = " ".join([card.id, card.domain, *card.tags, normalize_markdown_body(card.body)])
         tokens = _tokenize(doc_text)
         counts = Counter(tokens)
         doc_counters.append(counts)
@@ -170,9 +169,6 @@ def retrieve_guidance(
         domain_tokens = set(_tokenize(card.domain))
         if domain_tokens & query_token_set:
             lexical_boost += 1.0
-
-        title_tokens = set(_tokenize(card.title))
-        lexical_boost += 0.5 * len(title_tokens & query_token_set)
 
         total_score = round(bm25 + lexical_boost, 6)
         if total_score > 0.0:

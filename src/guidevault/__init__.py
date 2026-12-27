@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from guidevault.adk_plugin import GuidevaultAdkPlugin
+from typing import TYPE_CHECKING, Any
+
 from guidevault.errors import (
     GuidevaultError,
     MissingDomainPackError,
@@ -67,7 +68,20 @@ from guidevault.vault import (
     verify_active_cards,
 )
 
+if TYPE_CHECKING:
+    from guidevault.adk_plugin import GuidevaultAdkPlugin
+
 __version__ = "0.1.0"
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily expose ADK adapter symbols without eagerly importing google-adk."""
+    if name == "GuidevaultAdkPlugin":
+        from guidevault.adk_plugin import GuidevaultAdkPlugin
+
+        return GuidevaultAdkPlugin
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "APPROVALS_REL_PATH",

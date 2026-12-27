@@ -71,6 +71,12 @@ _VOLATILE_TOTAL_ASSERTION_RE = re.compile(
     r"[^.\n]{0,35}\b(?:is|was|equals|=)\s*[$€£]?\s*(\d[\d,]*(?:\.\d+)?)\b",
     re.IGNORECASE,
 )
+_THRESHOLD_CONTEXT_RE = re.compile(
+    r"(?:>=|<=|>|<|\b(?:above|below|over|under|exceeding|exceeds|at\s+least|at\s+most|"
+    r"up\s+to|minimum|min|maximum|max|cap|capped\s+at|limit|threshold|tier|bracket|"
+    r"floor|ceiling|requires?\s+approval|qualif(?:y|ies)\s+for|free\s+shipping|sla)\b)",
+    re.IGNORECASE,
+)
 _RANKED_LIST_LINE_RE = re.compile(
     r"^\s*\d+[.)]\s+[A-Z][^\n]{1,60}"
     r"(?:\s*[-\u2013\u2014:]\s*[$€£]?\s*\d[\d,]*(?:\.\d+)?|\s*\([$€£]?\s*\d[\d,]*(?:\.\d+)?\))\s*$"
@@ -81,6 +87,18 @@ _RANKED_TOP_N_INLINE_RE = re.compile(
 )
 _TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$")
 _TABLE_NUMERIC_CELL_RE = re.compile(r"^\s*[$€£]?\s*-?\d[\d,]*(?:\.\d+)?%?\s*$")
+_POLICY_TABLE_HEADER_RE = re.compile(
+    r"\b(?:tier|sla|threshold|limit|limits|min|max|cap|window|days|hours|minutes|seconds|"
+    r"timeout|retry|retries|rate|percent|pct|rule|status|level|severity|priority|bucket|"
+    r"bracket|cutoff|fee|discount|plan|approval|quota|budget)\b",
+    re.IGNORECASE,
+)
+_SNAPSHOT_TABLE_HEADER_RE = re.compile(
+    r"\b(?:customer|client|account|product|merchant|vendor|store|company|rank|revenue|sales|"
+    r"gmv|total_revenue|net_revenue|gross_revenue|arr|mrr|profit|spend|actual|expected_output|"
+    r"expected_result|balance)\b",
+    re.IGNORECASE,
+)
 _PINNED_SNAPSHOT_KEY_RE = re.compile(
     r'"(?:expected_rows|expected_output|expected_result|pinned_result|snapshot_date)"\s*:',
     re.IGNORECASE,
@@ -123,7 +141,7 @@ def _iter_safe_vault_files(vault_root: Path, escaped_paths: set[str]) -> list[Pa
     """Enumerate regular files inside vault_root without crossing escaping symlinks."""
     root_resolved = vault_root.resolve()
     files: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(vault_root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
         base = Path(dirpath)
         dirnames.sort()
         filenames.sort()
@@ -131,7 +149,7 @@ def _iter_safe_vault_files(vault_root: Path, escaped_paths: set[str]) -> list[Pa
         safe_dirs: list[str] = []
         for dirname in dirnames:
             entry = base / dirname
-            rel = entry.relative_to(vault_root).as_posix()
+            rel = entry.relative_to(root_resolved).as_posix()
             if rel in escaped_paths or entry.is_symlink():
                 continue
             safe_dirs.append(dirname)
@@ -139,7 +157,7 @@ def _iter_safe_vault_files(vault_root: Path, escaped_paths: set[str]) -> list[Pa
 
         for filename in filenames:
             entry = base / filename
-            rel = entry.relative_to(vault_root).as_posix()
+            rel = entry.relative_to(root_resolved).as_posix()
             if rel in escaped_paths:
                 continue
             if entry.is_symlink():
@@ -148,7 +166,7 @@ def _iter_safe_vault_files(vault_root: Path, escaped_paths: set[str]) -> list[Pa
                     continue
             if entry.is_file():
                 files.append(entry)
-    return sorted(files, key=lambda p: p.relative_to(vault_root).as_posix())
+    return sorted(files, key=lambda p: p.relative_to(root_resolved).as_posix())
 
 
 def _is_zero_literal(numeric_text: str) -> bool:
@@ -157,6 +175,23 @@ def _is_zero_literal(numeric_text: str) -> bool:
         return float(cleaned) == 0.0
     except ValueError:
         return False
+
+
+def _is_policy_definition_table(header_line: str) -> bool:
+    """Return True when Markdown table headers clearly describe policy tiers/SLAs/thresholds."""
+    headers = [cell.strip() for cell in header_line.strip().strip("|").split("|") if cell.strip()]
+    if not headers:
+        return False
+    normalized_headers = [h.replace("-", " ").replace("_", " ") for h in headers]
+    if any(
+        _SNAPSHOT_TABLE_HEADER_RE.search(raw) or _SNAPSHOT_TABLE_HEADER_RE.search(norm)
+        for raw, norm in zip(headers, normalized_headers, strict=True)
+    ):
+        return False
+    return any(
+        _POLICY_TABLE_HEADER_RE.search(raw) or _POLICY_TABLE_HEADER_RE.search(norm)
+        for raw, norm in zip(headers, normalized_headers, strict=True)
+    )
 
 
 def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
@@ -169,7 +204,22 @@ def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
     ranked_start_line = 0
 
     for idx, line in enumerate(lines, start=1):
-        if _VOLATILE_CURRENCY_RE.search(line):
+        volatile_assertion = any(
+            not _is_zero_literal(match.group(1))
+            for match in _VOLATILE_TOTAL_ASSERTION_RE.finditer(line)
+        )
+        if volatile_assertion:
+            violations.append(
+                LintViolation(
+                    guard="parametric_rule",
+                    path=rel,
+                    line=idx,
+                    message="Hard-coded volatile aggregate total assertion detected.",
+                )
+            )
+        if _VOLATILE_CURRENCY_RE.search(line) and (
+            volatile_assertion or not _THRESHOLD_CONTEXT_RE.search(line)
+        ):
             violations.append(
                 LintViolation(
                     guard="parametric_rule",
@@ -178,16 +228,6 @@ def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
                     message="Hard-coded volatile currency total detected in Guidance Card.",
                 )
             )
-        for match in _VOLATILE_TOTAL_ASSERTION_RE.finditer(line):
-            if not _is_zero_literal(match.group(1)):
-                violations.append(
-                    LintViolation(
-                        guard="parametric_rule",
-                        path=rel,
-                        line=idx,
-                        message="Hard-coded volatile aggregate total assertion detected.",
-                    )
-                )
         if _RANKED_TOP_N_INLINE_RE.search(line):
             violations.append(
                 LintViolation(
@@ -233,10 +273,12 @@ def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
             )
         )
 
-    # Detect pinned Markdown result tables with >= 2 concrete numeric/currency data rows.
+    # Detect pinned Markdown result tables with >= 2 concrete numeric/currency data rows,
+    # while allowing legitimate policy tier / SLA / threshold definition tables.
     idx = 0
     while idx + 1 < len(lines):
         if "|" in lines[idx] and _TABLE_SEP_RE.match(lines[idx + 1]):
+            header_line = lines[idx]
             table_start = idx + 1
             numeric_rows = 0
             row_idx = idx + 2
@@ -245,7 +287,7 @@ def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
                 if any(_TABLE_NUMERIC_CELL_RE.match(cell) for cell in cells):
                     numeric_rows += 1
                 row_idx += 1
-            if numeric_rows >= 2:
+            if numeric_rows >= 2 and not _is_policy_definition_table(header_line):
                 violations.append(
                     LintViolation(
                         guard="parametric_rule",
@@ -355,6 +397,7 @@ def lint_vault(
     vault_root: Path | str,
     *,
     extra_denylist: Sequence[str] = (),
+    ignore_pending_approval_for: str | None = None,
 ) -> LintReport:
     """Run all 5 fail-closed lint guards over a Guidance Vault."""
     root = Path(vault_root)
@@ -371,8 +414,10 @@ def lint_vault(
             )
         )
 
+    root_resolved = root.resolve()
+
     # Guard 1: Path fence
-    escaped = scan_path_fence(root)
+    escaped = scan_path_fence(root_resolved)
     escaped_set = set(escaped)
     for rel in escaped:
         violations.append(
@@ -383,14 +428,14 @@ def lint_vault(
             )
         )
 
-    safe_files = _iter_safe_vault_files(root, escaped_set)
+    safe_files = _iter_safe_vault_files(root_resolved, escaped_set)
 
     # Guard 2: Strict schema (extra="forbid") & unique IDs across vault folders
     seen_ids: dict[str, str] = {}
     parsed_cards: list[GuidanceCard] = []
 
     for file_path in safe_files:
-        rel = file_path.relative_to(root).as_posix()
+        rel = file_path.relative_to(root_resolved).as_posix()
         parts = Path(rel).parts
         if not parts or file_path.suffix.lower() != ".md":
             continue
@@ -510,6 +555,8 @@ def lint_vault(
         for card in sorted(parsed_cards, key=lambda c: c.id):
             if card.status is not GuidanceCardStatus.ACTIVE:
                 continue
+            if ignore_pending_approval_for is not None and card.id == ignore_pending_approval_for:
+                continue
             rel = card.relative_path or f"guidance/{card.id}.md"
             latest = approvals_map.get(card.id)
             if latest is None:
@@ -549,7 +596,7 @@ def lint_vault(
         violations.extend(_scan_parametric_card(card))
 
     # Guard 5: Clean-room & secret scanner (entire vault)
-    violations.extend(_scan_cleanroom_and_secrets(root, safe_files, extra_denylist))
+    violations.extend(_scan_cleanroom_and_secrets(root_resolved, safe_files, extra_denylist))
 
     ordered = tuple(sorted(violations, key=lambda v: (v.guard, v.path, v.line or 0, v.message)))
     return LintReport(violations=ordered)

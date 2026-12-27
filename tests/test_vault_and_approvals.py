@@ -359,3 +359,98 @@ def test_symlink_escaping_vault_fails_closed(tmp_path: Path) -> None:
 
     with pytest.raises(GuidevaultError, match="Path fence"):
         load_guidance_cards(vault)
+
+
+def test_b1_append_after_missing_trailing_lf_and_unicode_separators_round_trip(
+    tmp_path: Path,
+) -> None:
+    vault = init_vault(tmp_path / "vault")
+    _write_card(vault, "rule.md", card_id="card_u", status="active")
+    card = load_guidance_cards(vault)[0]
+
+    # Write a valid first JSONL record WITHOUT trailing LF
+    first_record = ApprovalRecord(
+        card_id=card.id,
+        spec_hash=card.spec_hash,
+        approved_by="sme_first",
+        approved_at_utc="2026-12-27T12:00:00Z",
+        action=ApprovalAction.APPROVE,
+        note="initial without trailing newline",
+    )
+    ledger_path = vault / APPROVALS_REL_PATH
+    ledger_path.write_bytes(first_record.model_dump_json().encode("utf-8"))
+
+    # Appending next record must insert LF separator and preserve both records cleanly
+    unicode_note = "line1\u2028line2\u2029end"
+    second_record = append_approval(
+        vault,
+        card_id=card.id,
+        spec_hash=card.spec_hash,
+        approved_by="sme_second",
+        action=ApprovalAction.APPROVE,
+        note=unicode_note,
+    )
+    loaded = load_approvals(vault)
+    assert len(loaded) == 2
+    assert loaded[0] == first_record
+    assert loaded[1] == second_record
+    assert loaded[1].note == unicode_note
+
+    # Literal U+2028 / U+2029 inside raw JSONL must also parse without line splitting
+    raw_with_unicode = (
+        '{"card_id":"card_u","spec_hash":"'
+        + card.spec_hash
+        + '","approved_by":"sme_raw","approved_at_utc":"2026-12-27T12:05:00Z",'
+        + '"action":"approve","note":"raw\u2028sep\u2029ok"}\n'
+    )
+    ledger_path.write_text(raw_with_unicode, encoding="utf-8")
+    raw_loaded = load_approvals(vault)
+    assert len(raw_loaded) == 1
+    assert raw_loaded[0].note == "raw\u2028sep\u2029ok"
+
+
+def test_b1_append_fails_closed_when_existing_ledger_corrupt(tmp_path: Path) -> None:
+    vault = init_vault(tmp_path / "vault")
+    _write_card(vault, "rule.md", card_id="card_c", status="draft")
+    card = load_guidance_cards(vault)[0]
+    ledger_path = vault / APPROVALS_REL_PATH
+    ledger_path.write_text("{broken json", encoding="utf-8")
+
+    with pytest.raises(TamperOrUnapprovedError):
+        append_approval(
+            vault,
+            card_id=card.id,
+            spec_hash=card.spec_hash,
+            approved_by="sme",
+            action=ApprovalAction.APPROVE,
+            note="should fail",
+        )
+    assert ledger_path.read_text(encoding="utf-8") == "{broken json"
+
+
+def test_b5_body_normalization_preserves_first_line_indentation(tmp_path: Path) -> None:
+    vault = init_vault(tmp_path / "vault")
+    indented_body = "    indented_code_line()\n    second_line()\n"
+    unindented_body = "indented_code_line()\n    second_line()\n"
+
+    _write_card(vault, "indented.md", card_id="card_indent", status="draft", body=indented_body)
+    loaded = load_guidance_cards(vault)[0]
+    assert loaded.body.startswith("    indented_code_line()")
+    assert normalize_markdown_body(indented_body) == "    indented_code_line()\n    second_line()"
+    assert normalize_markdown_body("    indented_code_line()  \r\n    second_line()\t\r\n\r\n") == (
+        "    indented_code_line()\n    second_line()"
+    )
+
+    card_indented = GuidanceCard(
+        id="card_indent",
+        title="Indented",
+        domain="commerce",
+        tags=("code",),
+        status=GuidanceCardStatus.DRAFT,
+        body="    indented_code_line()  \r\n    second_line()\t\r\n\r\n",
+    )
+    card_indented_lf = card_indented.model_copy(update={"body": indented_body})
+    card_unindented = card_indented.model_copy(update={"body": unindented_body})
+
+    assert card_indented.spec_hash == card_indented_lf.spec_hash
+    assert card_indented.spec_hash != card_unindented.spec_hash

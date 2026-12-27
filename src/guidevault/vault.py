@@ -131,7 +131,7 @@ def scan_path_fence(vault_root: Path) -> list[str]:
     if vault_root.is_symlink() and not root_resolved.is_dir():
         return ["."]
 
-    for dirpath, dirnames, filenames in os.walk(vault_root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(root_resolved, followlinks=False):
         base = Path(dirpath)
         dirnames.sort()
         filenames.sort()
@@ -139,7 +139,7 @@ def scan_path_fence(vault_root: Path) -> list[str]:
         safe_dirnames: list[str] = []
         for dirname in dirnames:
             entry = base / dirname
-            rel = entry.relative_to(vault_root).as_posix()
+            rel = entry.relative_to(root_resolved).as_posix()
             if entry.is_symlink():
                 target = entry.resolve(strict=False)
                 if not target.is_relative_to(root_resolved):
@@ -150,7 +150,7 @@ def scan_path_fence(vault_root: Path) -> list[str]:
 
         for filename in filenames:
             entry = base / filename
-            rel = entry.relative_to(vault_root).as_posix()
+            rel = entry.relative_to(root_resolved).as_posix()
             if entry.is_symlink():
                 target = entry.resolve(strict=False)
                 if not target.is_relative_to(root_resolved):
@@ -161,11 +161,12 @@ def scan_path_fence(vault_root: Path) -> list[str]:
 
 def _iter_markdown_files_fenced(vault_root: Path, folder_name: str) -> list[Path]:
     """Return sorted Markdown files under vault_root/<folder_name>, enforcing path fence."""
-    folder = vault_root / folder_name
+    root_resolved = vault_root.resolve()
+    folder = root_resolved / folder_name
     if not folder.exists() and not folder.is_symlink():
         return []
 
-    ensure_within_vault(vault_root, folder)
+    ensure_within_vault(root_resolved, folder)
     if not folder.is_dir():
         return []
 
@@ -175,14 +176,14 @@ def _iter_markdown_files_fenced(vault_root: Path, folder_name: str) -> list[Path
         dirnames.sort()
         filenames.sort()
         for dirname in dirnames:
-            ensure_within_vault(vault_root, base / dirname)
+            ensure_within_vault(root_resolved, base / dirname)
         for filename in filenames:
             candidate = base / filename
-            ensure_within_vault(vault_root, candidate)
+            ensure_within_vault(root_resolved, candidate)
             if candidate.suffix.lower() == ".md":
                 files.append(candidate)
 
-    return sorted(files, key=lambda p: p.relative_to(vault_root).as_posix())
+    return sorted(files, key=lambda p: p.relative_to(root_resolved).as_posix())
 
 
 def parse_markdown_frontmatter(
@@ -225,9 +226,10 @@ def parse_markdown_frontmatter(
 
 def load_guidance_card_file(vault_root: Path, file_path: Path) -> GuidanceCard:
     """Load and strictly validate a single Guidance Card file."""
-    ensure_within_vault(vault_root, file_path)
-    rel = file_path.relative_to(vault_root).as_posix()
-    raw_text = file_path.read_text(encoding="utf-8")
+    root_resolved = vault_root.resolve()
+    file_resolved = ensure_within_vault(root_resolved, file_path)
+    rel = file_resolved.relative_to(root_resolved).as_posix()
+    raw_text = file_resolved.read_text(encoding="utf-8")
     fm_data, body = parse_markdown_frontmatter(raw_text, source_label=rel)
     try:
         fm = GuidanceCardFrontmatter.model_validate(fm_data)
@@ -267,7 +269,7 @@ def load_guidance_cards(vault_root: Path | str) -> tuple[GuidanceCard, ...]:
 
 def load_world_facts(vault_root: Path | str) -> tuple[WorldFact, ...]:
     """Load and validate all World Facts from <vault-root>/world/."""
-    root = Path(vault_root)
+    root = Path(vault_root).resolve()
     facts: list[WorldFact] = []
     seen_ids: dict[str, str] = {}
     for md_file in _iter_markdown_files_fenced(root, "world"):
@@ -302,7 +304,7 @@ def load_world_facts(vault_root: Path | str) -> tuple[WorldFact, ...]:
 
 def load_incident_retros(vault_root: Path | str) -> tuple[IncidentRetro, ...]:
     """Load and validate all Incident Retros from <vault-root>/retros/."""
-    root = Path(vault_root)
+    root = Path(vault_root).resolve()
     retros: list[IncidentRetro] = []
     seen_ids: dict[str, str] = {}
     for md_file in _iter_markdown_files_fenced(root, "retros"):
@@ -338,6 +340,19 @@ def load_incident_retros(vault_root: Path | str) -> tuple[IncidentRetro, ...]:
     return tuple(sorted(retros, key=lambda r: r.id))
 
 
+def _split_physical_jsonl_lines(raw_text: str) -> list[str]:
+    """Split JSONL text strictly on physical LF boundaries (never Unicode U+2028/U+2029)."""
+    if raw_text == "":
+        return []
+    if raw_text.endswith("\r\n"):
+        trimmed = raw_text[:-2]
+    elif raw_text.endswith("\n"):
+        trimmed = raw_text[:-1]
+    else:
+        trimmed = raw_text
+    return [line[:-1] if line.endswith("\r") else line for line in trimmed.split("\n")]
+
+
 def load_approvals(vault_root: Path | str) -> tuple[ApprovalRecord, ...]:
     """Read append-only state/approvals.jsonl, failing closed on any malformed line."""
     root = Path(vault_root)
@@ -346,12 +361,12 @@ def load_approvals(vault_root: Path | str) -> tuple[ApprovalRecord, ...]:
         return ()
 
     ensure_within_vault(root, ledger_path)
-    raw_text = ledger_path.read_text(encoding="utf-8")
+    raw_text = ledger_path.read_bytes().decode("utf-8")
     if raw_text == "":
         return ()
 
     records: list[ApprovalRecord] = []
-    for lineno, line in enumerate(raw_text.splitlines(), start=1):
+    for lineno, line in enumerate(_split_physical_jsonl_lines(raw_text), start=1):
         if not line.strip():
             raise TamperOrUnapprovedError(
                 f"state/approvals.jsonl:{lineno}: empty or whitespace-only JSONL line."
@@ -395,7 +410,7 @@ def append_approval(
     note: str = "",
     approved_at_utc: str | None = None,
 ) -> ApprovalRecord:
-    """Append a validated Approval Record to state/approvals.jsonl."""
+    """Validate existing ledger fail-closed, then append a validated Approval Record."""
     root = Path(vault_root)
     state_dir = root / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -403,6 +418,15 @@ def append_approval(
 
     ledger_path = root / APPROVALS_REL_PATH
     ensure_within_vault(root, ledger_path)
+
+    # Validate existing ledger fail-closed before appending anything.
+    load_approvals(root)
+
+    needs_leading_lf = False
+    if ledger_path.exists():
+        existing_bytes = ledger_path.read_bytes()
+        if existing_bytes and not existing_bytes.endswith(b"\n"):
+            needs_leading_lf = True
 
     timestamp = approved_at_utc or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     record = ApprovalRecord(
@@ -413,8 +437,9 @@ def append_approval(
         action=action,
         note=note,
     )
-    serialized = record.model_dump_json() + "\n"
-    with ledger_path.open("a", encoding="utf-8") as fh:
+    prefix = "\n" if needs_leading_lf else ""
+    serialized = f"{prefix}{record.model_dump_json()}\n"
+    with ledger_path.open("a", encoding="utf-8", newline="\n") as fh:
         fh.write(serialized)
         fh.flush()
     return record
