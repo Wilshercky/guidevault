@@ -18,11 +18,16 @@ from google.adk.models.llm_response import LlmResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from guidevault.cli import main as cli_main
-from guidevault.compiler import compile_review_note, load_checks_spec
+from guidevault.compiler import (
+    compile_review_note,
+    load_checks_spec,
+    verify_checks_spec_freshness,
+)
 from guidevault.errors import (
     CompileError,
     EvalRuntimeError,
     MissingDomainPackError,
+    StaleEvalSpecError,
     UnknownCheckKindError,
 )
 from guidevault.evaluator import evaluate_vault_checks
@@ -31,7 +36,6 @@ from guidevault.lint import LintSeverity, lint_vault
 from guidevault.models import (
     CaseRunRecord,
     CheckResult,
-    ChecksSpec,
     CheckVerdict,
     EvalExitCode,
     InjectedCardRef,
@@ -514,12 +518,14 @@ def test_b7_deleting_auto_guidance_injected_fails_lint_and_eval(
     ]
     checks_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
 
-    # Strict ChecksSpec rejects missing required self-card core.guidance_injected
-    with pytest.raises(ValidationError):
-        ChecksSpec.model_validate(raw)
+    # Freshness gate rejects missing required self-card core.guidance_injected with STALE_EVAL_SPEC
+    loaded = load_checks_spec(vault, "card_shade")
+    with pytest.raises(StaleEvalSpecError) as exc_stale:
+        verify_checks_spec_freshness(vault, loaded)
+    assert exc_stale.value.code == "STALE_EVAL_SPEC"
 
     assert cli_main(["lint", str(vault)]) == int(EvalExitCode.FAIL)
-    capsys.readouterr()
+    assert "STALE_EVAL_SPEC" in capsys.readouterr().err
 
     traces = tmp_path / "no_cards.jsonl"
     traces.write_text(

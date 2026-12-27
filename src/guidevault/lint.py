@@ -21,10 +21,10 @@ from guidevault.compiler import (
 from guidevault.errors import (
     CompileError,
     GuidevaultError,
+    MissingDomainPackError,
     TamperOrUnapprovedError,
     UnknownCheckKindError,
 )
-from guidevault.invariants import get_core_invariant_checker
 from guidevault.models import (
     ApprovalAction,
     ChecksSpec,
@@ -38,6 +38,7 @@ from guidevault.models import (
     WorldFactFrontmatter,
     is_sweep_profile_yaml_mapping,
 )
+from guidevault.registry import DomainPackRegistry
 from guidevault.review_note import (
     find_missing_review_note_file_refs,
     parse_review_note_sections,
@@ -813,6 +814,7 @@ def lint_vault(
     *,
     extra_denylist: Sequence[str] = (),
     ignore_pending_approval_for: str | None = None,
+    registry: DomainPackRegistry | None = None,
 ) -> LintReport:
     """Run all 5 fail-closed lint guards over a Guidance Vault."""
     root = Path(vault_root)
@@ -972,28 +974,45 @@ def lint_vault(
                                 f"checks.json has {chk_case.eval_id!r}."
                             )
                         conv = ec_dict.get("conversation")
-                        if not isinstance(conv, list) or not conv or not isinstance(conv[0], dict):
+                        if not isinstance(conv, list):
                             raise ValueError(
-                                f"eval_case {chk_case.eval_id!r} missing conversation[0]."
+                                f"eval_case {chk_case.eval_id!r} must contain exactly one "
+                                "conversation turn."
                             )
-                        conv0 = cast(dict[Any, Any], conv[0])
+                        conv_list = cast(list[Any], conv)
+                        if len(conv_list) != 1 or not isinstance(conv_list[0], dict):
+                            raise ValueError(
+                                f"eval_case {chk_case.eval_id!r} must contain exactly one "
+                                "conversation turn."
+                            )
+                        conv0 = cast(dict[Any, Any], conv_list[0])
                         uc = conv0.get("user_content")
                         if not isinstance(uc, dict):
                             raise ValueError(
                                 f"eval_case {chk_case.eval_id!r} missing user_content."
                             )
                         uc_dict = cast(dict[Any, Any], uc)
-                        uc_parts = uc_dict.get("parts")
-                        if (
-                            not isinstance(uc_parts, list)
-                            or not uc_parts
-                            or not isinstance(uc_parts[0], dict)
-                        ):
+                        if uc_dict.get("role") != "user":
                             raise ValueError(
-                                f"eval_case {chk_case.eval_id!r} missing user_content.parts[0]."
+                                f"eval_case {chk_case.eval_id!r} user_content.role must be 'user'."
                             )
-                        uc_part0 = cast(dict[Any, Any], uc_parts[0])
-                        if uc_part0.get("text") != chk_case.user_prompt:
+                        uc_parts = uc_dict.get("parts")
+                        if not isinstance(uc_parts, list):
+                            raise ValueError(
+                                f"eval_case {chk_case.eval_id!r} user_content.parts must contain "
+                                "exactly one text part."
+                            )
+                        uc_parts_list = cast(list[Any], uc_parts)
+                        if len(uc_parts_list) != 1 or not isinstance(uc_parts_list[0], dict):
+                            raise ValueError(
+                                f"eval_case {chk_case.eval_id!r} user_content.parts must contain "
+                                "exactly one text part."
+                            )
+                        uc_part0 = cast(dict[Any, Any], uc_parts_list[0])
+                        if (
+                            set(uc_part0.keys()) != {"text"}
+                            or uc_part0.get("text") != chk_case.user_prompt
+                        ):
                             raise ValueError(
                                 f"Expanded user prompt drift for eval_id {chk_case.eval_id!r} "
                                 "between evalset.json and checks.json."
@@ -1162,7 +1181,7 @@ def lint_vault(
                 )
 
             # N3: Validate explicitly tagged `yaml invariants` / `yaml oracle` blocks if present
-            structured_diags = _lint_explicit_structured_blocks(note)
+            structured_diags = _lint_explicit_structured_blocks(note, registry=registry)
             for diag_msg in structured_diags:
                 if rn_fm.status is GuidanceCardStatus.ACTIVE:
                     violations.append(
@@ -1388,7 +1407,7 @@ def lint_vault(
                 for inv in checks_spec.property_invariants:
                     if (
                         inv.kind == "core.guidance_injected"
-                        and inv.params.get("card_id") == checks_spec.card_id
+                        and str(inv.params.get("card_id", "")).strip() == checks_spec.card_id
                     ):
                         has_self_guidance = True
                         if inv.params.get("spec_hash") != latest.spec_hash:
@@ -1436,10 +1455,15 @@ def lint_vault(
     return LintReport(violations=ordered_violations, warnings=ordered_warnings)
 
 
-def _lint_explicit_structured_blocks(note: ReviewNote) -> list[str]:
-    """Surface parse or unknown core.* kind errors on explicitly tagged invariants/oracle blocks."""
+def _lint_explicit_structured_blocks(
+    note: ReviewNote,
+    *,
+    registry: DomainPackRegistry | None = None,
+) -> list[str]:
+    """Validate explicitly tagged yaml invariants / yaml oracle blocks via DomainPackRegistry."""
     diags: list[str] = []
     loc = note.relative_path or note.frontmatter.target_card_id
+    domain = note.frontmatter.domain
 
     sec3_has_tagged = False
     try:
@@ -1455,21 +1479,6 @@ def _lint_explicit_structured_blocks(note: ReviewNote) -> list[str]:
         if "invariants" in note.sections.property_invariants.content.lower():
             diags.append(exc.message)
 
-    if sec3_has_tagged:
-        try:
-            invariants = parse_review_note_invariants(note)
-        except CompileError as exc:
-            diags.append(exc.message)
-        else:
-            for inv in invariants:
-                if not inv.kind.startswith("core."):
-                    continue
-                try:
-                    checker = get_core_invariant_checker(inv.kind)
-                    checker.validate_params(inv.params)
-                except (UnknownCheckKindError, ValidationError) as exc:
-                    diags.append(f"Invalid Section 3 invariant {inv.id!r} ({inv.kind}): {exc}")
-
     sec4_has_tagged = False
     try:
         sec4_blocks = extract_fenced_blocks(
@@ -1484,11 +1493,42 @@ def _lint_explicit_structured_blocks(note: ReviewNote) -> list[str]:
         if "oracle" in note.sections.dynamic_oracle.content.lower():
             diags.append(exc.message)
 
-    if sec4_has_tagged:
+    if not sec3_has_tagged and not sec4_has_tagged:
+        return diags
+
+    effective_registry = registry if registry is not None else DomainPackRegistry()
+
+    if sec3_has_tagged:
         try:
-            parse_review_note_oracle(note)
+            invariants = parse_review_note_invariants(note)
         except CompileError as exc:
             diags.append(exc.message)
+        else:
+            for inv in invariants:
+                try:
+                    checker = effective_registry.resolve_invariant_checker(
+                        inv.kind,
+                        domain=domain,
+                    )
+                    checker.validate_params(inv.params)
+                except (UnknownCheckKindError, MissingDomainPackError, ValidationError) as exc:
+                    diags.append(f"Invalid Section 3 invariant {inv.id!r} ({inv.kind}): {exc}")
+
+    if sec4_has_tagged:
+        try:
+            oracle = parse_review_note_oracle(note)
+        except CompileError as exc:
+            diags.append(exc.message)
+        else:
+            if oracle is not None:
+                try:
+                    runner = effective_registry.resolve_oracle_runner(
+                        oracle.kind,
+                        domain=domain,
+                    )
+                    runner.validate_spec(oracle.spec)
+                except (UnknownCheckKindError, MissingDomainPackError, ValidationError) as exc:
+                    diags.append(f"Invalid Section 4 Dynamic Oracle ({oracle.kind}): {exc}")
 
     return diags
 

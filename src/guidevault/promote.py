@@ -65,6 +65,10 @@ _STRICT_CONFIG = ConfigDict(frozen=True, extra="forbid")
 _UNCHECKED_BOX_RE = re.compile(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?\[\s\]", re.MULTILINE)
 _LIST_PREFIX_RE = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
 _CHECKED_BOX_PREFIX_RE = re.compile(r"^\[[xX]\]\s*")
+_MD_BOLD_STAR_RE = re.compile(r"\*\*(.+?)\*\*")
+_MD_BOLD_UNDER_RE = re.compile(r"(?<!\w)__(.+?)__(?!\w)")
+_MD_ITALIC_STAR_RE = re.compile(r"\*([^*]+?)\*")
+_MD_ITALIC_UNDER_RE = re.compile(r"(?<!\w)_([^_]+?)_(?!\w)")
 _EMPTY_REVIEWER_RE = re.compile(r"^reviewer\s*:\s*$", re.IGNORECASE)
 _REVIEWER_KV_RE = re.compile(r"^reviewer\s*:\s*(.+)$", re.IGNORECASE)
 _PLACEHOLDER_REVIEWER_TOKENS: frozenset[str] = frozenset(
@@ -114,6 +118,21 @@ class PromoteResult(BaseModel):
     approval_record: ApprovalRecord
 
 
+def _strip_markdown_emphasis(text: str) -> str:
+    """Strip inline Markdown emphasis (** / __ / * / _ / backticks) preserving identifier '_'."""
+    current = text
+    while True:
+        updated = current.replace("`", "")
+        updated = _MD_BOLD_STAR_RE.sub(r"\1", updated)
+        updated = _MD_BOLD_UNDER_RE.sub(r"\1", updated)
+        updated = _MD_ITALIC_STAR_RE.sub(r"\1", updated)
+        updated = _MD_ITALIC_UNDER_RE.sub(r"\1", updated)
+        updated = updated.strip()
+        if updated == current:
+            return current
+        current = updated
+
+
 def _normalize_signoff_line(raw_line: str) -> str:
     text = raw_line.strip()
     while True:
@@ -124,11 +143,11 @@ def _normalize_signoff_line(raw_line: str) -> str:
         text = updated
     if text in {"-", "*", "+"}:
         return ""
-    return text
+    return _strip_markdown_emphasis(text)
 
 
 def _is_signoff_placeholder(text: str) -> bool:
-    cleaned = text.strip().strip("`").strip()
+    cleaned = _strip_markdown_emphasis(text)
     if not cleaned:
         return True
     lowered = cleaned.lower().rstrip(".:;!")
@@ -441,36 +460,30 @@ def promote_review_note(
 
     # 6. Resolve Sweep Profile & verify all placeholders across prompt_template and oracle
     inline_sweeps = _extract_inline_sweeps(review_note)
-    effective_sweep_name = (
-        fm.sweep_profile
-        if fm.sweep_profile is not None
-        else (
-            inline_sweeps[0].name
-            if inline_sweeps
-            else (existing_checks.sweep_profile if existing_checks is not None else None)
-        )
+    same_domain = existing_checks is not None and fm.domain == existing_checks.domain
+    inherited_sweep_name = (
+        existing_checks.sweep_profile
+        if (same_domain and existing_checks is not None and not inline_sweeps)
+        else None
     )
-    can_fallback_to_existing = (
-        existing_checks is not None
+    effective_sweep_name = (
+        fm.sweep_profile if fm.sweep_profile is not None else inherited_sweep_name
+    )
+    can_fallback_inline = (
+        same_domain
+        and existing_checks is not None
         and not inline_sweeps
-        and (fm.sweep_profile is None or fm.sweep_profile == existing_checks.sweep_profile)
+        and fm.sweep_profile is None
+        and existing_checks.sweep_profile is None
     )
     profile = resolve_sweep_profile(
         root_resolved,
-        profile_name=fm.sweep_profile
-        if fm.sweep_profile is not None
-        else (
-            None
-            if inline_sweeps
-            else (existing_checks.sweep_profile if existing_checks is not None else None)
-        ),
+        profile_name=effective_sweep_name,
         domain=fm.domain,
         registry=effective_registry,
         inline_profiles=inline_sweeps,
         fallback_cases=(
-            existing_checks.cases
-            if (existing_checks is not None and can_fallback_to_existing)
-            else ()
+            existing_checks.cases if (existing_checks is not None and can_fallback_inline) else ()
         ),
     )
 
@@ -479,6 +492,7 @@ def promote_review_note(
         root_resolved,
         extra_denylist=extra_denylist,
         ignore_pending_approval_for=target_card_id,
+        registry=effective_registry,
     )
     if not lint_report.ok:
         details = "; ".join(v.format_diagnostic() for v in lint_report.violations[:5])

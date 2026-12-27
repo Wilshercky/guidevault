@@ -178,7 +178,9 @@ def _load_adk_app(app_spec: str) -> Any:
         obj: Any = importlib.import_module(mod_name)
         for part in attr_path.split("."):
             obj = getattr(obj, part)
-    except (ImportError, AttributeError) as exc:
+    except (GuidevaultError, asyncio.CancelledError):
+        raise
+    except Exception as exc:
         raise EvalRuntimeError(f"Unable to load ADK app {app_spec!r}: {exc}") from exc
 
     if callable(obj):
@@ -496,7 +498,24 @@ class CheckEvaluator:
 
 
 def _strict_param_values_equal(expected: Any, observed: Any) -> bool:
-    if isinstance(expected, bool) != isinstance(observed, bool):
+    if isinstance(expected, bool) or isinstance(observed, bool):
+        return type(expected) is type(observed) and expected is observed
+    if isinstance(expected, Mapping) and isinstance(observed, Mapping):
+        exp_map = cast(Mapping[Any, Any], expected)
+        obs_map = cast(Mapping[Any, Any], observed)
+        if set(exp_map.keys()) != set(obs_map.keys()):
+            return False
+        return all(_strict_param_values_equal(exp_map[k], obs_map[k]) for k in exp_map)
+    if isinstance(expected, (list, tuple)) and isinstance(observed, (list, tuple)):
+        exp_seq = cast(Sequence[Any], expected)
+        obs_seq = cast(Sequence[Any], observed)
+        if len(exp_seq) != len(obs_seq):
+            return False
+        return all(
+            _strict_param_values_equal(e_item, o_item)
+            for e_item, o_item in zip(exp_seq, obs_seq, strict=True)
+        )
+    if isinstance(expected, (Mapping, list, tuple)) or isinstance(observed, (Mapping, list, tuple)):
         return False
     return bool(expected == observed)
 

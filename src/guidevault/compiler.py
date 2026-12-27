@@ -386,15 +386,6 @@ def resolve_sweep_profile(
             if inline.name == safe_name:
                 return inline
 
-        # Fall back to prior compiled slices (e.g., compile --card for inline profile)
-        if fallback_cases:
-            return SweepProfile(
-                name=safe_name,
-                slices=tuple(
-                    SweepSlice(slice_id=c.slice_id, params=dict(c.params)) for c in fallback_cases
-                ),
-            )
-
         raise CompileError(
             f"Sweep Profile {safe_name!r} not found in world/sweeps/{safe_name}.yaml "
             f"or any registered Domain Pack (domain={domain!r})."
@@ -587,7 +578,10 @@ def with_auto_guidance_invariant(
     for inv in invariants:
         if inv.id == AUTO_GUIDANCE_INVARIANT_ID:
             continue
-        if inv.kind == "core.guidance_injected" and inv.params.get("card_id") == card_id:
+        if (
+            inv.kind == "core.guidance_injected"
+            and str(inv.params.get("card_id", "")).strip() == card_id
+        ):
             explicit_hash = inv.params.get("spec_hash")
             if explicit_hash is not None and explicit_hash != card_spec_hash:
                 raise CompileError(
@@ -835,8 +829,7 @@ def compile_review_note(
         card_spec_hash=prospective_hash,
         domain=note.frontmatter.domain,
         prompt_template=note.frontmatter.prompt_template,
-        sweep_profile_name=note.frontmatter.sweep_profile
-        or (profile.name if inline_profiles else None),
+        sweep_profile_name=note.frontmatter.sweep_profile,
         source_review_notes=(rel_note,),
         authored_invariants=authored_invariants,
         dynamic_oracle=dynamic_oracle,
@@ -958,7 +951,10 @@ def verify_checks_spec_freshness(
 
     has_canonical_self_check = False
     for inv in checks.property_invariants:
-        if inv.kind == "core.guidance_injected" and inv.params.get("card_id") == checks.card_id:
+        if (
+            inv.kind == "core.guidance_injected"
+            and str(inv.params.get("card_id", "")).strip() == checks.card_id
+        ):
             if inv.params.get("spec_hash") != latest.spec_hash:
                 raise StaleEvalSpecError(
                     f"evalsets/{checks.card_id}.checks.json invariant {inv.id!r} pins stale "
@@ -1017,12 +1013,13 @@ def compile_card_evalset(
     authored_invariants = tuple(
         inv for inv in existing.property_invariants if inv.id != AUTO_GUIDANCE_INVARIANT_ID
     )
+    can_fallback_inline = existing.sweep_profile is None and card.domain == existing.domain
     profile = resolve_sweep_profile(
         root_resolved,
         profile_name=existing.sweep_profile,
         domain=card.domain,
         registry=effective_registry,
-        fallback_cases=existing.cases,
+        fallback_cases=existing.cases if can_fallback_inline else (),
     )
 
     artifacts = build_compiled_artifacts(

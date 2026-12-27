@@ -986,23 +986,15 @@ class ChecksSpec(BaseModel):
             if inv.id in seen_inv:
                 raise ValueError(f"Duplicate Property Invariant id {inv.id!r} in ChecksSpec.")
             seen_inv.add(inv.id)
-            if inv.kind == "core.guidance_injected" and inv.params.get("card_id") == self.card_id:
+            if (
+                inv.kind == "core.guidance_injected"
+                and str(inv.params.get("card_id", "")).strip() == self.card_id
+            ):
                 self_guidance_checks.append(inv)
-        if not self_guidance_checks:
-            raise ValueError(
-                f"ChecksSpec for {self.card_id!r} must include a required "
-                "'core.guidance_injected' invariant targeting card_id "
-                f"{self.card_id!r} with exact card_spec_hash."
-            )
         if len(self_guidance_checks) > 1:
             raise ValueError(
                 f"ChecksSpec for {self.card_id!r} must not declare duplicate "
                 "self-targeted 'core.guidance_injected' invariants."
-            )
-        if self_guidance_checks[0].params.get("spec_hash") != self.card_spec_hash:
-            raise ValueError(
-                f"Self-targeted 'core.guidance_injected' invariant in ChecksSpec for "
-                f"{self.card_id!r} must pin spec_hash == card_spec_hash."
             )
         if not self.cases:
             raise ValueError("ChecksSpec must contain at least one compiled evaluation case.")
