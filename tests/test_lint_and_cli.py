@@ -600,6 +600,43 @@ def test_round3_approve_allows_thresholds_and_procedural_percentages(
     assert lint_vault(vault).ok is True
 
 
+@pytest.mark.parametrize(
+    ("label", "bad_body"),
+    [
+        (
+            "regional-rounded-north-south",
+            "Regional conversion rates (rounded): North 12%, South 17%\n",
+        ),
+        (
+            "december-rounded-north-south",
+            "December conversion rates (rounded): North 12%, South 17%\n",
+        ),
+        (
+            "q3-retention-clamped-emea-apac",
+            "Q3 retention (clamped): EMEA 84%, APAC 79%\n",
+        ),
+    ],
+)
+def test_round4_rejects_parenthetical_observed_percentage_snapshots_in_lint_and_approve(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    label: str,
+    bad_body: str,
+) -> None:
+    vault = init_vault(tmp_path / f"vault_r4_{label}")
+    _write_valid_card(vault, "bad.md", card_id="card_r4_bad", status="draft", body=bad_body)
+
+    report = lint_vault(vault)
+    assert report.ok is False, f"Expected parametric violation for {label}"
+    assert any(v.guard == "parametric_rule" for v in report.violations)
+
+    assert cli_main(
+        ["approve", "card_r4_bad", "--vault", str(vault), "--by", "reviewer", "--note", label]
+    ) == int(EvalExitCode.FAIL)
+    assert "parametric_rule" in capsys.readouterr().err
+    assert (vault / "state" / "approvals.jsonl").read_text(encoding="utf-8") == ""
+
+
 def test_n3_relative_vault_root_with_absolute_card_path_and_escaping_symlink(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

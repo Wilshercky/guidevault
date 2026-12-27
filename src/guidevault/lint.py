@@ -84,16 +84,48 @@ _THRESHOLD_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _SNAPSHOT_RESULT_CUE_RE = re.compile(
-    r"\b(?:q[1-4]|fy\s*\d{2,4}|20\d{2}|was|were|actual|expected\s+(?:total|revenue|output|"
-    r"result|quarterly)|for\s+(?:emea|apac|amer|na|latam|us|eu|uk|north\s+america|europe))\b",
+    r"\b(?:q[1-4]|fy\s*\d{2,4}|20\d{2}|was|were|actual|observed|snapshot|"
+    r"january|february|march|april|may|june|july|august|september|october|november|december|"
+    r"regional\s+(?:conversion|retention|churn|sales|revenue|metrics?|results?)|"
+    r"expected\s+(?:total|revenue|output|result|quarterly)|"
+    r"for\s+(?:emea|apac|amer|na|latam|us|eu|uk|north\s+america|europe))\b",
     re.IGNORECASE,
 )
-_PROCEDURAL_PCT_CONTEXT_RE = re.compile(
-    r"\b(?:round(?:ed|ing)?|nearest|clamp(?:ed|ing)?|bound(?:ed|s|ing)?|"
-    r"scal(?:e|ed|ing)|normaliz(?:e|ed|ing)|precision|decimal|range|floor|ceiling|"
-    r"cap(?:ped|ping)?|clip(?:ped|ping)?|truncate|increment|step|interval|"
-    r"between|within|tolerance)\b",
+_PROCEDURAL_PCT_RULE_RE = re.compile(
+    r"(?:\bround\b[^.\n]{0,40}\bto\s+(?:the\s+)?nearest\s+\d+(?:\.\d+)?%"
+    r"|\b(?:clamp|cap|bound|clip|scale|normalize|floor|ceil(?:ing)?)\b"
+    r"[^.\n]{0,40}\b(?:to|between|at|within)\s+\d+(?:\.\d+)?%"
+    r"|\bbetween\s+\d+(?:\.\d+)?%\s+and\s+\d+(?:\.\d+)?%"
+    r"|\bfrom\s+\d+(?:\.\d+)?%\s+to\s+\d+(?:\.\d+)?%"
+    r"|\bwithin\s+[+-]?\d+(?:\.\d+)?%)",
     re.IGNORECASE,
+)
+_LABELED_PCT_PAIR_RE = re.compile(r"\b([A-Z][A-Za-z0-9_-]{1,24})\s*(?:[:=]|\s)\s*\d+(?:\.\d+)?%")
+_NON_ENTITY_PCT_LABELS: frozenset[str] = frozenset(
+    {
+        "above",
+        "and",
+        "at",
+        "below",
+        "between",
+        "bound",
+        "cap",
+        "ceiling",
+        "clamp",
+        "floor",
+        "from",
+        "max",
+        "maximum",
+        "min",
+        "minimum",
+        "nearest",
+        "over",
+        "round",
+        "scale",
+        "to",
+        "under",
+        "within",
+    }
 )
 _PERCENT_LITERAL_RE = re.compile(r"\b\d+(?:\.\d+)?%")
 _ENTITY_PCT_LINE_RE = re.compile(
@@ -347,13 +379,19 @@ def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
                 )
             )
 
-        # Multi-percentage regional/metric snapshot on a single line
-        # (distinguish procedural rounding/clamping/range instructions from observed snapshots).
-        has_procedural_pct_ctx = bool(_PROCEDURAL_PCT_CONTEXT_RE.search(line))
-        if (
-            len(_PERCENT_LITERAL_RE.findall(line)) >= 2
-            and not has_threshold_ctx
-            and not (has_procedural_pct_ctx and not has_snapshot_cue)
+        # Multi-percentage regional/metric snapshot on a single line:
+        # Observed/pinned entity/region/period percentage snapshots take strict precedence over
+        # descriptive participles like "(rounded)" or "(clamped)"; only explicit imperative
+        # formatting/range rules or policy thresholds are exempted.
+        labeled_pct_pairs = [
+            match.group(1)
+            for match in _LABELED_PCT_PAIR_RE.finditer(line)
+            if match.group(1).lower() not in _NON_ENTITY_PCT_LABELS
+        ]
+        has_observed_pct_snapshot = has_snapshot_cue or len(labeled_pct_pairs) >= 2
+        has_procedural_pct_rule = bool(_PROCEDURAL_PCT_RULE_RE.search(line))
+        if len(_PERCENT_LITERAL_RE.findall(line)) >= 2 and (
+            has_observed_pct_snapshot or (not has_threshold_ctx and not has_procedural_pct_rule)
         ):
             violations.append(
                 LintViolation(
