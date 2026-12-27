@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
+from collections import Counter, defaultdict, deque
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from pathlib import Path
@@ -73,6 +74,21 @@ class SqliteQueryOracleSpec(BaseModel):
                     "Oracle SQL must use named ':param' bind placeholders, "
                     f"not positional or unnamed {placeholder.sql('sqlite')!r}."
                 )
+        for node in ast_root.walk():
+            if isinstance(node, exp.Identifier) and not node.quoted:
+                raw_ident = str(node.this)
+                if raw_ident.startswith(("$", "@", "?")):
+                    raise ValueError(
+                        "Oracle SQL must use named ':param' bind placeholders, "
+                        f"not unquoted SQLite bind form {raw_ident!r}."
+                    )
+            elif isinstance(node, exp.Var):
+                raw_var = str(node.this)
+                if raw_var.startswith(("$", "@", "?")):
+                    raise ValueError(
+                        "Oracle SQL must use named ':param' bind placeholders, "
+                        f"not SQLite bind form {raw_var!r}."
+                    )
         return stripped
 
     @field_validator("tool_name")
@@ -163,28 +179,182 @@ def _align_rows(
     return reordered, None
 
 
-def _has_perfect_bipartite_matching(
-    adj: Sequence[Sequence[int]],
-    n: int,
-) -> tuple[bool, int | None]:
-    """Kuhn's augmenting-path bipartite matching for order-independent unordered row comparison."""
-    match_right: list[int] = [-1] * n
+def _row_non_numeric_signature(row: Sequence[Any]) -> tuple[tuple[Any, ...], bool]:
+    """Return exact hashable signature for non-numeric cells plus has_numeric flag."""
+    sig_parts: list[Any] = []
+    has_numeric = False
+    for val in row:
+        if val is None:
+            sig_parts.append(("null",))
+        elif isinstance(val, bool):
+            sig_parts.append(("bool", val))
+        elif isinstance(val, (int, float)):
+            has_numeric = True
+            sig_parts.append(("num",))
+        elif isinstance(val, (str, bytes)):
+            sig_parts.append((type(val).__name__, val))
+        else:
+            sig_parts.append(("other", type(val).__qualname__, repr(val)))
+    return tuple(sig_parts), has_numeric
 
-    def _augment(u: int, visited: list[bool]) -> bool:
-        for v in adj[u]:
-            if visited[v]:
+
+def _canonical_exact_row_key(row: Sequence[Any]) -> tuple[Any, ...] | None:
+    """Convert a row into an exact hashable key (using Fraction for finite numbers).
+
+    Returns None if any numeric cell is non-finite (NaN/Inf), which can never match.
+    """
+    parts: list[Any] = []
+    for val in row:
+        if val is None:
+            parts.append(("null",))
+        elif isinstance(val, bool):
+            parts.append(("bool", val))
+        elif isinstance(val, (int, float)):
+            if isinstance(val, float) and not math.isfinite(val):
+                return None
+            parts.append(("num", Fraction(val)))
+        elif isinstance(val, (str, bytes)):
+            parts.append((type(val).__name__, val))
+        else:
+            parts.append(("other", type(val).__qualname__, repr(val)))
+    return tuple(parts)
+
+
+def _dinic_max_flow_iterative(
+    num_nodes: int,
+    source: int,
+    sink: int,
+    adj: list[list[list[int]]],
+) -> int:
+    """Zero-recursion iterative Dinic max-flow (BFS level graph + explicit stack DFS)."""
+    total_flow = 0
+    while True:
+        level = [-1] * num_nodes
+        level[source] = 0
+        queue: deque[int] = deque([source])
+        while queue:
+            u = queue.popleft()
+            next_lvl = level[u] + 1
+            for to, cap, _ in adj[u]:
+                if cap > 0 and level[to] == -1:
+                    level[to] = next_lvl
+                    if to == sink:
+                        break
+                    queue.append(to)
+        if level[sink] == -1:
+            break
+
+        it = [0] * num_nodes
+        path_nodes: list[int] = [source]
+        path_edges: list[int] = []
+
+        while path_nodes:
+            u = path_nodes[-1]
+            if u == sink:
+                pushed = min(adj[path_nodes[k]][path_edges[k]][1] for k in range(len(path_edges)))
+                sat_idx: int | None = None
+                for k, e_idx in enumerate(path_edges):
+                    frm = path_nodes[k]
+                    edge = adj[frm][e_idx]
+                    edge[1] -= pushed
+                    adj[edge[0]][edge[2]][1] += pushed
+                    if edge[1] == 0 and sat_idx is None:
+                        sat_idx = k
+                total_flow += pushed
+                if sat_idx is not None:
+                    del path_nodes[sat_idx + 1 :]
+                    del path_edges[sat_idx:]
+                    it[path_nodes[-1]] += 1
+                else:
+                    path_nodes = [source]
+                    path_edges = []
                 continue
-            visited[v] = True
-            if match_right[v] == -1 or _augment(match_right[v], visited):
-                match_right[v] = u
-                return True
-        return False
 
-    for u in range(n):
-        visited = [False] * n
-        if not _augment(u, visited):
-            return False, u
-    return True, None
+            u_edges = adj[u]
+            advanced = False
+            while it[u] < len(u_edges):
+                e_idx = it[u]
+                to, cap, _ = u_edges[e_idx]
+                if cap > 0 and level[to] == level[u] + 1:
+                    path_nodes.append(to)
+                    path_edges.append(e_idx)
+                    advanced = True
+                    break
+                it[u] += 1
+
+            if not advanced:
+                level[u] = -1
+                path_nodes.pop()
+                if path_edges:
+                    path_edges.pop()
+                    it[path_nodes[-1]] += 1
+
+    return total_flow
+
+
+def _match_numeric_partition_iterative(
+    cand_rows: Sequence[Sequence[Any]],
+    oracle_rows: Sequence[Sequence[Any]],
+    *,
+    tolerance: float,
+) -> bool:
+    """Exact order-independent, zero-recursion matching for a numeric partition.
+
+    Compresses identical canonical row values into capacitated flow nodes so 1,000 duplicate
+    rows solve in O(1) while preserving mathematically optimal global matching under tolerance
+    (never greedily pre-cancelling exact numeric matches when tolerance > 0).
+    """
+    n = len(cand_rows)
+    cand_groups: dict[tuple[Any, ...], tuple[Sequence[Any], int]] = {}
+    for row in cand_rows:
+        key = _canonical_exact_row_key(row)
+        if key is None:
+            return False
+        prev = cand_groups.get(key)
+        cand_groups[key] = (row, 1) if prev is None else (prev[0], prev[1] + 1)
+
+    oracle_groups: dict[tuple[Any, ...], tuple[Sequence[Any], int]] = {}
+    for row in oracle_rows:
+        key = _canonical_exact_row_key(row)
+        if key is None:
+            return False
+        prev = oracle_groups.get(key)
+        oracle_groups[key] = (row, 1) if prev is None else (prev[0], prev[1] + 1)
+
+    if tolerance == 0.0:
+        return Counter({k: v[1] for k, v in cand_groups.items()}) == Counter(
+            {k: v[1] for k, v in oracle_groups.items()}
+        )
+
+    left_items = list(cand_groups.values())
+    right_items = list(oracle_groups.values())
+    l_count = len(left_items)
+    r_count = len(right_items)
+    source = 0
+    left_offset = 1
+    right_offset = 1 + l_count
+    sink = right_offset + r_count
+    num_nodes = sink + 1
+
+    adj: list[list[list[int]]] = [[] for _ in range(num_nodes)]
+
+    def _add_edge(u: int, v: int, cap: int) -> None:
+        adj[u].append([v, cap, len(adj[v])])
+        adj[v].append([u, 0, len(adj[u]) - 1])
+
+    for i, (_row, cnt) in enumerate(left_items):
+        _add_edge(source, left_offset + i, cnt)
+
+    for j, (_row, cnt) in enumerate(right_items):
+        _add_edge(right_offset + j, sink, cnt)
+
+    for i, (l_row, l_cap) in enumerate(left_items):
+        u = left_offset + i
+        for j, (r_row, r_cap) in enumerate(right_items):
+            if _rows_equal(l_row, r_row, tolerance=tolerance):
+                _add_edge(u, right_offset + j, min(l_cap, r_cap))
+
+    return _dinic_max_flow_iterative(num_nodes, source, sink, adj) == n
 
 
 def _compare_row_sets(
@@ -211,21 +381,53 @@ def _compare_row_sets(
                 )
         return True, f"Matched {len(oracle_rows)} row(s) (exact_ordered, tolerance={tolerance})."
 
-    # Order-independent exact bipartite matching (Kuhn's augmenting-path algorithm)
-    n = len(cand_rows)
-    adj: list[list[int]] = [
-        [j for j in range(n) if _rows_equal(cand_rows[i], oracle_rows[j], tolerance=tolerance)]
-        for i in range(n)
-    ]
-    matched_all, unmatched_idx = _has_perfect_bipartite_matching(adj, n)
-    if not matched_all:
-        bad_idx = unmatched_idx if unmatched_idx is not None else 0
+    # Unordered: partition by exact non-numeric signature, use Counter for non-numeric
+    # partitions and zero-recursion iterative max-flow matching for numeric partitions.
+    cand_parts: dict[tuple[Any, ...], list[Sequence[Any]]] = defaultdict(list)
+    oracle_parts: dict[tuple[Any, ...], list[Sequence[Any]]] = defaultdict(list)
+    part_has_numeric: dict[tuple[Any, ...], bool] = {}
+
+    for row in cand_rows:
+        sig, has_num = _row_non_numeric_signature(row)
+        cand_parts[sig].append(row)
+        part_has_numeric[sig] = has_num
+
+    for row in oracle_rows:
+        sig, has_num = _row_non_numeric_signature(row)
+        oracle_parts[sig].append(row)
+        part_has_numeric[sig] = part_has_numeric.get(sig, False) or has_num
+
+    if set(cand_parts.keys()) != set(oracle_parts.keys()):
         return (
             False,
-            f"Candidate row #{bad_idx} {list(cand_rows[bad_idx])!r} could not be bijectively "
-            "matched to any oracle row (unordered).",
+            "Unordered row set mismatch: non-numeric row signatures differ between "
+            "candidate and oracle.",
         )
-    return True, f"Matched {n} row(s) (unordered, tolerance={tolerance})."
+
+    for sig, c_bucket in cand_parts.items():
+        o_bucket = oracle_parts[sig]
+        if len(c_bucket) != len(o_bucket):
+            return (
+                False,
+                f"Unordered partition count mismatch: candidate has {len(c_bucket)} row(s), "
+                f"oracle has {len(o_bucket)} row(s).",
+            )
+        if not part_has_numeric[sig]:
+            # Zero numeric cells: verify exact multiset equality via Counter (O(N), zero recursion)
+            c_exact = Counter(_canonical_exact_row_key(r) for r in c_bucket)
+            o_exact = Counter(_canonical_exact_row_key(r) for r in o_bucket)
+            if c_exact != o_exact:
+                return False, "Unordered non-numeric row multiset mismatch."
+            continue
+
+        if not _match_numeric_partition_iterative(c_bucket, o_bucket, tolerance=tolerance):
+            return (
+                False,
+                "Unordered numeric partition could not be bijectively matched "
+                f"within tolerance={tolerance}.",
+            )
+
+    return True, f"Matched {len(oracle_rows)} row(s) (unordered, tolerance={tolerance})."
 
 
 class SqliteQueryOracleRunner:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -117,6 +118,13 @@ def extract_sql_calls(
         resp for resp in record.tool_responses if str(resp.get("name", "")) == tool_name
     ]
 
+    call_id_counts: Counter[str] = Counter()
+    for call in matching_calls:
+        cid = _extract_explicit_call_id(call)
+        if cid is not None:
+            call_id_counts[cid] += 1
+    duplicate_call_ids = {cid for cid, count in call_id_counts.items() if count > 1}
+
     resp_by_id: dict[str, dict[str, Any]] = {}
     duplicate_resp_ids: set[str] = set()
     unlabeled_responses: list[dict[str, Any]] = []
@@ -144,7 +152,11 @@ def extract_sql_calls(
         call_id = _extract_explicit_call_id(call)
         matched_resp: dict[str, Any] | None = None
         if call_id is not None:
-            if call_id in resp_by_id and call_id not in duplicate_resp_ids:
+            if (
+                call_id not in duplicate_call_ids
+                and call_id not in duplicate_resp_ids
+                and call_id in resp_by_id
+            ):
                 matched_resp = resp_by_id[call_id]
         else:
             if unlabeled_idx < len(unlabeled_responses):
@@ -1400,28 +1412,217 @@ def _iter_aggs_in_select_scope(select: exp.Select) -> list[exp.AggFunc]:
     return aggs
 
 
-def _query_is_preaggregated(query: exp.Expr) -> bool:
-    """Return True iff query collapses rows via GROUP BY, DISTINCT, or projection aggregates."""
+def _has_limit_at_most_one(node: exp.Expr) -> bool:
+    """Return True if query has an explicit integer literal LIMIT 0 or LIMIT 1."""
+    limit_clause = node.args.get("limit")
+    if not isinstance(limit_clause, exp.Limit):
+        return False
+    lim_expr = limit_clause.expression
+    if isinstance(lim_expr, exp.Literal) and lim_expr.is_number and not lim_expr.is_string:
+        raw_text = str(lim_expr.this)
+        if _POSITIVE_INT_LITERAL_RE.match(raw_text) and int(raw_text) <= 1:
+            return True
+    return False
+
+
+def _projection_output_names(
+    select: exp.Select,
+    positional_cols: Sequence[str] = (),
+) -> list[set[str]]:
+    """Return per-projection lowercase output column names for a SELECT."""
+    outputs: list[set[str]] = []
+    for idx, proj in enumerate(select.expressions):
+        names: set[str] = set()
+        if idx < len(positional_cols) and positional_cols[idx]:
+            names.add(positional_cols[idx])
+        if isinstance(proj, exp.Alias) and proj.alias:
+            names.add(proj.alias.lower())
+        elif isinstance(proj, exp.Column) and proj.name:
+            names.add(proj.name.lower())
+        outputs.append(names)
+    return outputs
+
+
+def _resolve_group_expr_output_names(
+    g_expr: exp.Expr,
+    select: exp.Select,
+    proj_outputs: Sequence[set[str]],
+) -> set[str]:
+    """Resolve a GROUP BY key expression to its projected output column name(s)."""
+    unwrapped = _unwrap_paren(g_expr)
+
+    # Positional GROUP BY 1, 2, ...
+    if (
+        isinstance(unwrapped, exp.Literal)
+        and unwrapped.is_number
+        and not unwrapped.is_string
+        and _POSITIVE_INT_LITERAL_RE.match(str(unwrapped.this))
+    ):
+        pos = int(str(unwrapped.this))
+        if 1 <= pos <= len(proj_outputs):
+            return set(proj_outputs[pos - 1])
+        return set()
+
+    resolved: set[str] = set()
+    g_sql = unwrapped.sql("sqlite").lower()
+    g_col_name = unwrapped.name.lower() if isinstance(unwrapped, exp.Column) else None
+
+    for proj, out_names in zip(select.expressions, proj_outputs, strict=True):
+        body = proj.this if isinstance(proj, exp.Alias) else proj
+        if g_col_name is not None and g_col_name in out_names:
+            resolved.update(out_names)
+        if isinstance(body, exp.Column) and g_col_name is not None:
+            if body.name.lower() == g_col_name:
+                resolved.update(out_names)
+        elif isinstance(body, exp.Expr) and body.sql("sqlite").lower() == g_sql:
+            resolved.update(out_names)
+    return resolved
+
+
+def _query_at_most_one_row_per_key(
+    query: exp.Expr,
+    *,
+    join_keys: frozenset[str] | None,
+    positional_cols: Sequence[str] = (),
+) -> bool:
+    """Return True iff query is guaranteed <= 1 row per join_keys tuple (or <= 1 row total).
+
+    - Scalar aggregate with no GROUP BY -> 1 row total (safe).
+    - LIMIT 1 (or LIMIT 0) -> <= 1 row total (safe).
+    - GROUP BY -> safe ONLY when every grouping key maps to a projected column in join_keys
+      (rejects finer groupings such as GROUP BY order_id, product_id when joined on order_id).
+    - SELECT DISTINCT -> safe ONLY when all projected columns are a subset of join_keys.
+    """
     node = _unwrap_paren(query)
     if isinstance(node, exp.Subquery) and isinstance(node.this, exp.Expr):
-        return _query_is_preaggregated(node.this)
+        sub_pos = _container_alias_column_names(node) or list(positional_cols)
+        return _query_at_most_one_row_per_key(
+            node.this,
+            join_keys=join_keys,
+            positional_cols=sub_pos,
+        )
+
+    if _has_limit_at_most_one(node):
+        return True
+
     if isinstance(node, exp.Select):
-        if node.args.get("group") is not None:
-            return True
-        if node.args.get("distinct") is not None:
-            return True
-        for proj in node.expressions:
-            if any(
-                True
-                for agg in _iter_aggs_in_select_scope(node)
-                if agg is proj or any(agg is desc for desc in proj.walk())
+        group_clause = node.args.get("group")
+        if group_clause is None:
+            # Scalar aggregate without GROUP BY collapses entire input into <= 1 row.
+            select_aggs = _iter_aggs_in_select_scope(node)
+            if select_aggs and any(
+                any(agg is proj or any(agg is desc for desc in proj.walk()) for agg in select_aggs)
+                for proj in node.expressions
             ):
                 return True
-        return False
+
+            # SELECT DISTINCT without GROUP BY: safe iff every projected column is in join_keys.
+            if node.args.get("distinct") is not None:
+                if not join_keys:
+                    return False
+                if any(isinstance(p, exp.Star) for p in node.expressions):
+                    return False
+                proj_outputs = _projection_output_names(node, positional_cols)
+                if not proj_outputs:
+                    return False
+                return all(bool(names) and bool(names & join_keys) for names in proj_outputs)
+            return False
+
+        # GROUP BY present: safe iff every grouping expression resolves to a column in join_keys.
+        if not join_keys or not isinstance(group_clause, exp.Group):
+            return False
+        group_exprs = [g for g in group_clause.expressions if isinstance(g, exp.Expr)]
+        if not group_exprs:
+            return False
+        proj_outputs = _projection_output_names(node, positional_cols)
+        for g_expr in group_exprs:
+            out_names = _resolve_group_expr_output_names(g_expr, node, proj_outputs)
+            if not (out_names & join_keys):
+                return False
+        return True
+
     if isinstance(node, exp.SetOperation):
-        # SQLite UNION / INTERSECT / EXCEPT without ALL deduplicates rows.
-        return bool(node.args.get("distinct", True))
+        # Deduplicating set operation (UNION/INTERSECT/EXCEPT without ALL): safe only if
+        # projected columns are a subset of join_keys.
+        if not bool(node.args.get("distinct", True)) or not join_keys:
+            return False
+        left_branch = node.this
+        if isinstance(left_branch, exp.Select):
+            if any(isinstance(p, exp.Star) for p in left_branch.expressions):
+                return False
+            proj_outputs = _projection_output_names(left_branch, positional_cols)
+            return bool(proj_outputs) and all(
+                bool(names) and bool(names & join_keys) for names in proj_outputs
+            )
     return False
+
+
+def _extract_join_keys_for_child(
+    select: exp.Select,
+    *,
+    child_src: exp.Expr,
+    child_alias: str,
+    parent_aliases: frozenset[str],
+) -> frozenset[str]:
+    """Collect child-side column names equated to parent_aliases via USING, ON, or WHERE."""
+    keys: set[str] = set()
+
+    raw_joins = select.args.get("joins") or ()
+    for join in raw_joins:
+        if not isinstance(join, exp.Join):
+            continue
+        join_target = join.this
+        join_alias = _source_alias_name(join_target) if isinstance(join_target, exp.Expr) else ""
+        # USING(col1, col2) applies when joining child_src or joining a parent against child_src
+        using_cols = join.args.get("using") or ()
+        if using_cols and (join_target is child_src or join_alias in parent_aliases):
+            for ident in using_cols:
+                if isinstance(ident, exp.Identifier) and ident.name:
+                    keys.add(ident.name.lower())
+
+        on_expr = join.args.get("on")
+        if isinstance(on_expr, exp.Expr):
+            for conj in _split_and_conjuncts(on_expr):
+                eq_expr = _unwrap_paren(conj)
+                if not isinstance(eq_expr, exp.EQ):
+                    continue
+                left = _unwrap_paren(eq_expr.this) if isinstance(eq_expr.this, exp.Expr) else None
+                right = (
+                    _unwrap_paren(eq_expr.expression)
+                    if isinstance(eq_expr.expression, exp.Expr)
+                    else None
+                )
+                if not (isinstance(left, exp.Column) and isinstance(right, exp.Column)):
+                    continue
+                lt = left.table.lower() if left.table else ""
+                rt = right.table.lower() if right.table else ""
+                if lt == child_alias and rt in parent_aliases:
+                    keys.add(left.name.lower())
+                elif rt == child_alias and lt in parent_aliases:
+                    keys.add(right.name.lower())
+
+    where = select.args.get("where")
+    if isinstance(where, exp.Where) and isinstance(where.this, exp.Expr):
+        for conj in _split_and_conjuncts(where.this):
+            eq_expr = _unwrap_paren(conj)
+            if not isinstance(eq_expr, exp.EQ):
+                continue
+            left = _unwrap_paren(eq_expr.this) if isinstance(eq_expr.this, exp.Expr) else None
+            right = (
+                _unwrap_paren(eq_expr.expression)
+                if isinstance(eq_expr.expression, exp.Expr)
+                else None
+            )
+            if not (isinstance(left, exp.Column) and isinstance(right, exp.Column)):
+                continue
+            lt = left.table.lower() if left.table else ""
+            rt = right.table.lower() if right.table else ""
+            if lt == child_alias and rt in parent_aliases:
+                keys.add(left.name.lower())
+            elif rt == child_alias and lt in parent_aliases:
+                keys.add(right.name.lower())
+
+    return frozenset(keys)
 
 
 def _query_carries_unaggregated_table(
@@ -1431,18 +1632,27 @@ def _query_carries_unaggregated_table(
     visible_ctes: frozenset[str],
     cte_defs: Mapping[str, exp.CTE],
     visited_ctes: frozenset[str],
+    join_keys: frozenset[str] | None = None,
+    positional_cols: Sequence[str] = (),
 ) -> bool:
-    """Return True if query projects unaggregated rows from target_table."""
+    """Return True if query projects potentially multi-row (fanout-prone) rows from target_table."""
     node = _unwrap_paren(query)
     if isinstance(node, exp.Subquery) and isinstance(node.this, exp.Expr):
+        sub_pos = _container_alias_column_names(node) or list(positional_cols)
         return _query_carries_unaggregated_table(
             node.this,
             target_table=target_table,
             visible_ctes=visible_ctes,
             cte_defs=cte_defs,
             visited_ctes=visited_ctes,
+            join_keys=join_keys,
+            positional_cols=sub_pos,
         )
-    if _query_is_preaggregated(node):
+    if _query_at_most_one_row_per_key(
+        node,
+        join_keys=join_keys,
+        positional_cols=positional_cols,
+    ):
         return False
 
     local_visible = visible_ctes
@@ -1463,6 +1673,7 @@ def _query_carries_unaggregated_table(
                 visible_ctes=local_visible,
                 cte_defs=local_defs,
                 visited_ctes=visited_ctes,
+                join_keys=None,
             )
             for src in _iter_direct_from_join_sources(node)
         )
@@ -1475,6 +1686,7 @@ def _query_carries_unaggregated_table(
             visible_ctes=local_visible,
             cte_defs=local_defs,
             visited_ctes=visited_ctes,
+            join_keys=None,
         )
         right_hit = isinstance(right, exp.Expr) and _query_carries_unaggregated_table(
             right,
@@ -1482,6 +1694,7 @@ def _query_carries_unaggregated_table(
             visible_ctes=local_visible,
             cte_defs=local_defs,
             visited_ctes=visited_ctes,
+            join_keys=None,
         )
         return left_hit or right_hit
     return False
@@ -1494,8 +1707,9 @@ def _source_carries_unaggregated_table(
     visible_ctes: frozenset[str],
     cte_defs: Mapping[str, exp.CTE],
     visited_ctes: frozenset[str],
+    join_keys: frozenset[str] | None = None,
 ) -> bool:
-    """Return True if a FROM/JOIN source (table/ungrouped CTE/subquery) scans target."""
+    """Return True if a FROM/JOIN source (table, CTE, or subquery) can fan out target_table."""
     if isinstance(src, exp.Table):
         phys = _physical_table_name(src, visible_ctes)
         if phys is not None:
@@ -1510,6 +1724,8 @@ def _source_carries_unaggregated_table(
                     visible_ctes=visible_ctes - {cte_name},
                     cte_defs=cte_defs,
                     visited_ctes=visited_ctes | {cte_name},
+                    join_keys=join_keys,
+                    positional_cols=_container_alias_column_names(cte_node),
                 )
         return False
     if isinstance(src, exp.Subquery) and isinstance(src.this, exp.Expr):
@@ -1519,6 +1735,8 @@ def _source_carries_unaggregated_table(
             visible_ctes=visible_ctes,
             cte_defs=cte_defs,
             visited_ctes=visited_ctes,
+            join_keys=join_keys,
+            positional_cols=_container_alias_column_names(src),
         )
     return False
 
@@ -1532,7 +1750,7 @@ def _source_alias_name(src: exp.Expr) -> str:
 
 
 class SqlNoFlatJoinAggChecker:
-    """Detects flat parent-child joins (and ungrouped CTEs/subqueries) aggregating parent cols."""
+    """Detects flat parent-child joins (and finer/ungrouped CTEs/subqueries) aggregating parent."""
 
     @property
     def kind(self) -> str:
@@ -1570,7 +1788,6 @@ class SqlNoFlatJoinAggChecker:
         for select, visible_ctes, cte_defs in _iter_scoped_selects(ast_root):
             sources = _iter_direct_from_join_sources(select)
             parent_aliases: set[str] = set()
-            has_unagg_child = False
 
             for src in sources:
                 if _source_carries_unaggregated_table(
@@ -1579,21 +1796,38 @@ class SqlNoFlatJoinAggChecker:
                     visible_ctes=visible_ctes,
                     cte_defs=cte_defs,
                     visited_ctes=frozenset(),
+                    join_keys=None,
                 ):
                     alias_name = _source_alias_name(src)
                     if alias_name:
                         parent_aliases.add(alias_name)
                     parent_aliases.add(validated.parent_table)
+
+            if not parent_aliases:
+                continue
+
+            frozen_parents = frozenset(parent_aliases)
+            has_fanout_child = False
+            for src in sources:
+                child_alias = _source_alias_name(src)
+                child_join_keys = _extract_join_keys_for_child(
+                    select,
+                    child_src=src,
+                    child_alias=child_alias,
+                    parent_aliases=frozen_parents,
+                )
                 if _source_carries_unaggregated_table(
                     src,
                     target_table=validated.child_table,
                     visible_ctes=visible_ctes,
                     cte_defs=cte_defs,
                     visited_ctes=frozenset(),
+                    join_keys=child_join_keys,
                 ):
-                    has_unagg_child = True
+                    has_fanout_child = True
+                    break
 
-            if not parent_aliases or not has_unagg_child:
+            if not has_fanout_child:
                 continue
 
             for agg in _iter_aggs_in_select_scope(select):
