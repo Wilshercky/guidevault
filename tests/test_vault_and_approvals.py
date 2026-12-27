@@ -510,3 +510,104 @@ def test_concurrent_append_approval_missing_trailing_lf_leaves_no_blank_lines(
     assert len(records) == 1 + num_writers
     assert records[0] == initial
     assert {r.approved_by for r in records[1:]} == {f"reviewer_{i}" for i in range(num_writers)}
+
+
+def test_multiprocess_concurrent_append_approval_missing_trailing_lf(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    import sys
+    import time
+
+    from guidevault.lint import lint_vault
+
+    vault = init_vault(tmp_path / "vault_multiproc")
+    _write_card(vault, "rule.md", card_id="card_mp", status="active")
+    card = load_guidance_cards(vault)[0]
+
+    initial = ApprovalRecord(
+        card_id=card.id,
+        spec_hash=card.spec_hash,
+        approved_by="seed_reviewer",
+        approved_at_utc="2026-12-27T12:00:00Z",
+        action=ApprovalAction.APPROVE,
+        note="seed without trailing lf",
+    )
+    ledger_path = vault / APPROVALS_REL_PATH
+    ledger_path.write_bytes(initial.model_dump_json().encode("utf-8"))
+
+    sync_dir = tmp_path / "sync"
+    sync_dir.mkdir()
+    go_file = sync_dir / "go"
+
+    worker_code = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "from guidevault.models import ApprovalAction\n"
+        "from guidevault.vault import append_approval\n"
+        "vault_dir, sync_dir, idx, card_id, spec_hash = sys.argv[1:6]\n"
+        "ready_path = Path(sync_dir) / f'ready_{idx}'\n"
+        "go_path = Path(sync_dir) / 'go'\n"
+        "ready_path.write_text('ready', encoding='utf-8')\n"
+        "deadline = time.monotonic() + 10.0\n"
+        "while not go_path.exists():\n"
+        "    if time.monotonic() > deadline:\n"
+        "        raise TimeoutError('Timed out waiting for go signal')\n"
+        "    time.sleep(0.002)\n"
+        "append_approval(\n"
+        "    Path(vault_dir),\n"
+        "    card_id=card_id,\n"
+        "    spec_hash=spec_hash,\n"
+        "    approved_by=f'proc_{idx}',\n"
+        "    action=ApprovalAction.APPROVE,\n"
+        "    note=f'multiproc write {idx}',\n"
+        ")\n"
+    )
+
+    num_procs = 4
+    procs: list[subprocess.Popen[str]] = []
+    try:
+        for i in range(num_procs):
+            proc = subprocess.Popen(  # noqa: S603
+                [
+                    sys.executable,
+                    "-c",
+                    worker_code,
+                    str(vault),
+                    str(sync_dir),
+                    str(i),
+                    card.id,
+                    card.spec_hash,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            procs.append(proc)
+
+        deadline = time.monotonic() + 10.0
+        while not all((sync_dir / f"ready_{i}").exists() for i in range(num_procs)):
+            assert time.monotonic() < deadline, "Timed out waiting for worker processes to be ready"
+            time.sleep(0.005)
+
+        go_file.write_text("go", encoding="utf-8")
+
+        for proc in procs:
+            _, stderr = proc.communicate(timeout=15.0)
+            assert proc.returncode == 0, stderr
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5.0)
+
+    raw = ledger_path.read_bytes().decode("utf-8")
+    assert "\n\n" not in raw
+    assert raw.endswith("\n")
+
+    records = load_approvals(vault)
+    assert len(records) == 1 + num_procs
+    assert records[0] == initial
+    assert {r.approved_by for r in records[1:]} == {f"proc_{i}" for i in range(num_procs)}
+    assert lint_vault(vault).ok is True
+    assert sorted(p.name for p in (vault / "state").iterdir()) == ["approvals.jsonl"]

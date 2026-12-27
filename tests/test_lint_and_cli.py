@@ -476,6 +476,22 @@ def test_b4_approve_refuses_cards_failing_lint_guards_without_modifying_ledger(
             "minimum-order-total-is-threshold",
             "The minimum order total is $1,000 for free shipping.\n",
         ),
+        (
+            "total-gte-threshold-free-shipping",
+            "Orders with a total >= $1,000 qualify for free shipping.\n",
+        ),
+        (
+            "total-lte-threshold-standard-shipping",
+            "Orders with a total <= $500 use standard shipping.\n",
+        ),
+        (
+            "procedural-round-and-clamp-percentages",
+            "Round rates to the nearest 1% and clamp to 100%.\n",
+        ),
+        (
+            "procedural-clamp-range-and-round-percentages",
+            "Clamp confidence scores between 0% and 100% and round to the nearest 1%.\n",
+        ),
     ],
 )
 def test_n2_parametric_scanner_allows_policy_thresholds_and_tier_tables(
@@ -495,6 +511,14 @@ def test_n2_parametric_scanner_allows_policy_thresholds_and_tier_tables(
         (
             "volatile-q3-revenue",
             "Total Q3 revenue was $48,200.\n",
+        ),
+        (
+            "volatile-q3-revenue-equals",
+            "Total Q3 revenue = $48,200.\n",
+        ),
+        (
+            "volatile-q3-conversion-comparison",
+            "Q3 conversion was 4.2% vs 3.8%.\n",
         ),
         (
             "ranked-em-dash-list",
@@ -538,6 +562,42 @@ def test_n2_parametric_scanner_still_rejects_volatile_totals_and_snapshots(
     report = lint_vault(vault)
     assert report.ok is False, f"Expected violation for {label}"
     assert any(v.guard == "parametric_rule" for v in report.violations)
+
+
+@pytest.mark.parametrize(
+    ("label", "good_body"),
+    [
+        (
+            "total-gte-free-shipping",
+            "Orders with a total >= $1,000 qualify for free shipping.\n",
+        ),
+        (
+            "total-lte-standard-shipping",
+            "Orders with a total <= $500 use standard shipping.\n",
+        ),
+        (
+            "procedural-round-clamp",
+            "Round rates to the nearest 1% and clamp to 100%.\n",
+        ),
+        (
+            "procedural-clamp-between-round",
+            "Clamp confidence scores between 0% and 100% and round to the nearest 1%.\n",
+        ),
+    ],
+)
+def test_round3_approve_allows_thresholds_and_procedural_percentages(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    label: str,
+    good_body: str,
+) -> None:
+    vault = init_vault(tmp_path / f"vault_r3_{label}")
+    _write_valid_card(vault, "rule.md", card_id="card_r3", status="active", body=good_body)
+    assert cli_main(
+        ["approve", "card_r3", "--vault", str(vault), "--by", "reviewer", "--note", label]
+    ) == int(EvalExitCode.PASS)
+    assert "card_r3" in capsys.readouterr().out
+    assert lint_vault(vault).ok is True
 
 
 def test_n3_relative_vault_root_with_absolute_card_path_and_escaping_symlink(

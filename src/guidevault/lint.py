@@ -68,7 +68,7 @@ _VOLATILE_CURRENCY_RE = re.compile(
 )
 _VOLATILE_TOTAL_ASSERTION_RE = re.compile(
     r"\b(?:total|sum|revenue|gmv|arr|mrr|balance|net\s+sales|gross\s+sales)\b"
-    r"[^.\n]{0,35}(?:\b(?:is|was|equals)\b|=)\s*[$€£]?\s*(\d[\d,]*(?:\.\d+)?)\b",
+    r"[^.\n]{0,35}(?:\b(?:is|was|equals)\b|(?<![<>!=])=(?!=))\s*[$€£]?\s*(\d[\d,]*(?:\.\d+)?)\b",
     re.IGNORECASE,
 )
 _THRESHOLD_QUALIFIER_BEFORE_TOTAL_RE = re.compile(
@@ -86,6 +86,13 @@ _THRESHOLD_CONTEXT_RE = re.compile(
 _SNAPSHOT_RESULT_CUE_RE = re.compile(
     r"\b(?:q[1-4]|fy\s*\d{2,4}|20\d{2}|was|were|actual|expected\s+(?:total|revenue|output|"
     r"result|quarterly)|for\s+(?:emea|apac|amer|na|latam|us|eu|uk|north\s+america|europe))\b",
+    re.IGNORECASE,
+)
+_PROCEDURAL_PCT_CONTEXT_RE = re.compile(
+    r"\b(?:round(?:ed|ing)?|nearest|clamp(?:ed|ing)?|bound(?:ed|s|ing)?|"
+    r"scal(?:e|ed|ing)|normaliz(?:e|ed|ing)|precision|decimal|range|floor|ceiling|"
+    r"cap(?:ped|ping)?|clip(?:ped|ping)?|truncate|increment|step|interval|"
+    r"between|within|tolerance)\b",
     re.IGNORECASE,
 )
 _PERCENT_LITERAL_RE = re.compile(r"\b\d+(?:\.\d+)?%")
@@ -340,8 +347,14 @@ def _scan_parametric_card(card: GuidanceCard) -> list[LintViolation]:
                 )
             )
 
-        # Multi-percentage regional/metric snapshot on a single line (without policy context).
-        if len(_PERCENT_LITERAL_RE.findall(line)) >= 2 and not has_threshold_ctx:
+        # Multi-percentage regional/metric snapshot on a single line
+        # (distinguish procedural rounding/clamping/range instructions from observed snapshots).
+        has_procedural_pct_ctx = bool(_PROCEDURAL_PCT_CONTEXT_RE.search(line))
+        if (
+            len(_PERCENT_LITERAL_RE.findall(line)) >= 2
+            and not has_threshold_ctx
+            and not (has_procedural_pct_ctx and not has_snapshot_cue)
+        ):
             violations.append(
                 LintViolation(
                     guard="parametric_rule",
