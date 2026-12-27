@@ -95,7 +95,7 @@ Every subcommand and flag below is provided by `guidevault` (`guidevault --help`
    - **Section 2 (`General rule`)**: the parametric, filter- and time-invariant operating rule.
    - **Structured checks**: at least one fenced `yaml invariants` block in Section 3 and/or a fenced `yaml oracle` block in Section 4.
    - **Sweep Profile**: a resolvable **Sweep Profile** in `world/sweeps/<name>.yaml`, an installed **Domain Pack**, or an inline fenced YAML block binding every `{{param}}` / `:param` placeholder.
-   - **Section 5 (`Human sign-off`)**: reviewer attribution and a checked `- [x]` confirmation.
+   - **Section 5 (`Human sign-off`)**: Identify the reviewer and complete all three checklist items (`- [x]`) in the seeded draft.
 
 6. **Dry-run compile the authored Review Note, then promote it** (human-gated transition to `guidance/`, `retros/`, `state/approvals.jsonl`, and `evalsets/`):
 

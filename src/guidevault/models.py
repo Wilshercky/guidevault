@@ -84,10 +84,12 @@ _PLACEHOLDER_TEXT_STUB_RE = re.compile(
     r"|\s+[-\u2013\u2014]"
     r"|[-\u2013\u2014](?:\s|$|[-\u2013\u2014])"
     r"|(?:\s*(?:\([^()]*\)|\[[^\[\]]*\]))+$"
-    r"|\s+(?:here|only|tbd|todo|pending|wip|tba)$"
-    r"|\s+to\s+be\s+(?:added|filled(?:\s+in)?|determined|completed)$"
-    r"|\s+for\s+(?:now|later)$"
-    r"|\s+for\s+a\s+future\b"
+    r"|\s+(?:"
+    r"here|only|tbd|todo|pending|wip|tba"
+    r"|to\s+be\s+(?:added|filled(?:\s+in)?|determined|completed)"
+    r"|for\s+(?:now|later)"
+    r"|for\s+a\s+future\s+(?:check|rule|invariant|oracle|note|test|card|section|item|entry|update)"
+    r")$"
     r")"
 )
 _PLACEHOLDER_STANDALONE: frozenset[str] = frozenset(

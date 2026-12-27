@@ -361,6 +361,22 @@ _POSITIVE_PLACEHOLDER_RULES: tuple[tuple[str, str], ...] = (
         "placeholder-text-sql-comments-rule",
         "Placeholder text in SQL comments must be stripped.",
     ),
+    (
+        "placeholder-text-for-a-future-invoice",
+        "Placeholder text for a future invoice must be removed before rendering.",
+    ),
+    (
+        "placeholder-text-for-future-invoices",
+        "Placeholder text for future invoices must be removed before rendering.",
+    ),
+    (
+        "placeholder-text-for-now-in-exports",
+        "Placeholder text for now must be rejected in exports.",
+    ),
+    (
+        "placeholder-text-here-before-approval",
+        "Placeholder text here must be replaced before approval.",
+    ),
     ("placeholder-values-control", "Placeholder values must be rejected."),
     ("pending-control", "Pending orders must be excluded from the count."),
 )
@@ -421,6 +437,86 @@ def test_placeholder_text_domain_rules_pass_across_sections_2_to_4_and_cli_lint(
     assert cli_main(["lint", str(vault)]) == int(EvalExitCode.PASS)
 
 
+@pytest.mark.parametrize(
+    ("label", "rule_line"),
+    [
+        (
+            "for-a-future-invoice",
+            "Placeholder text for a future invoice must be removed before rendering.",
+        ),
+        (
+            "for-future-invoices",
+            "Placeholder text for future invoices must be removed before rendering.",
+        ),
+        (
+            "for-now-in-exports",
+            "Placeholder text for now must be rejected in exports.",
+        ),
+        (
+            "here-before-approval",
+            "Placeholder text here must be replaced before approval.",
+        ),
+    ],
+)
+def test_n3_placeholder_text_domain_rules_promote_cleanly_via_cli(
+    tmp_path: Path,
+    label: str,
+    rule_line: str,
+) -> None:
+    vault = init_vault(tmp_path / f"vault_promote_{label}")
+    note_md = (
+        "---\n"
+        "note_type: review_note\n"
+        "trace_id: inv_n3_01\n"
+        f"target_card_id: card_n3_{label.replace('-', '_')}\n"
+        "title: Remove placeholder text before delivery\n"
+        "domain: commerce\n"
+        "tags:\n"
+        "  - formatting\n"
+        "status: draft\n"
+        'prompt_template: "Render report for {{label}}."\n'
+        "sweep_profile: areas\n"
+        "---\n"
+        "\n"
+        "## 1. What went wrong\n"
+        "Observed unresolved template text in rendered output.\n\n"
+        "## 2. General rule\n"
+        f"{rule_line}\n\n"
+        "## 3. Must-always-be-true checks (Property Invariants)\n"
+        f"{_NEUTRAL_SWEEP_TOP_LEVEL}\n"
+        "```yaml invariants\n"
+        "- id: inv_no_placeholder_marker\n"
+        "  label: Output excludes unresolved placeholder markers\n"
+        "  kind: core.response_excludes_pattern\n"
+        "  params:\n"
+        '    pattern: "\\\\{\\\\{.*\\\\}\\\\}"\n'
+        "```\n\n"
+        "## 4. Optional reference formula (Dynamic Oracle)\n"
+        "<!-- Optional -->\n\n"
+        "## 5. Human sign-off\n"
+        "- Reviewer: `@sme_reviewer`\n"
+        "- [x] Section 1 sanitized (no secrets, PII, or proprietary strings)\n"
+        "- [x] Section 2 is 100% parametric (filter- and time-invariant)\n"
+        "- [x] At least one Property Invariant (Section 3) or Dynamic Oracle (Section 4) added\n"
+    )
+    (vault / "inbox" / f"{label}.md").write_text(note_md, encoding="utf-8")
+
+    assert cli_main(["lint", str(vault)]) == int(EvalExitCode.PASS)
+    assert cli_main(
+        [
+            "promote",
+            f"inbox/{label}.md",
+            "--vault",
+            str(vault),
+            "--by",
+            "@sme_reviewer",
+            "--note",
+            "Verified N3 domain rule",
+        ]
+    ) == int(EvalExitCode.PASS)
+    assert cli_main(["lint", str(vault)]) == int(EvalExitCode.PASS)
+
+
 _ROUND1_B1_STUBS: tuple[tuple[str, str], ...] = (
     ("r1-paren-tbd", "Placeholder text (TBD)"),
     ("r1-mixed-case-paren-tbd-period", "pLaCeHoLdEr TeXt (tBd)."),
@@ -445,6 +541,9 @@ _ROUND1_B1_STUBS: tuple[tuple[str, str], ...] = (
     ("for-now", "placeholder text for now"),
     ("for-later", "placeholder text for later"),
     ("for-future-check", "placeholder text for a future check"),
+    ("for-future-rule", "placeholder text for a future rule"),
+    ("for-future-invariant", "placeholder text for a future invariant"),
+    ("for-future-oracle", "placeholder text for a future oracle"),
     ("bare-trailing-dash", "placeholder text-"),
     ("endash-fill", "placeholder text \u2013 fill in"),
     ("emdash-fill", "placeholder text \u2014 fill in"),
