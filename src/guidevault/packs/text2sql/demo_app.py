@@ -261,7 +261,9 @@ def build_demo_app(
         model=effective_model,
         instruction=(
             "You are a read-only SQL analyst for acme_commerce. Use describe_schema and run_sql "
-            "and follow all injected Guidance Vault rules."
+            "and follow all injected Guidance Vault rules. Ensure your final run_sql call is the "
+            "final answer query with the exact required columns and sort order; do not run "
+            "exploratory follow-up queries after the final answer query."
         ),
         tools=[run_sql, describe_schema],
     )

@@ -108,8 +108,12 @@ When ranking top customers by net revenue for a requested region and reporting w
 - Exclude internal test sandbox accounts (`c.is_internal_test = 0`).
 - Filter the reporting period on `o.recognized_date` using a half-open interval
   (`>=` period start and `<` period end).
+- Return exactly these three output columns in order: `customer_id`, `customer_name`,
+  `net_revenue` (no extra or renamed columns).
 - Order deterministically by `net_revenue DESC, c.customer_id ASC` and apply the
   requested `LIMIT`.
+- Ensure the final `run_sql` call is the final answer query; do not run exploratory
+  follow-up queries after the final answer query.
 
 ## 3. Must-always-be-true checks (Property Invariants)
 ```yaml invariants
@@ -165,6 +169,12 @@ When ranking top customers by net revenue for a requested region and reporting w
     primary_order_direction: desc
     require_tie_breaker_column: customer_id
     tie_breaker_direction: asc
+    order_keys:
+      - net_revenue
+      - customer_id
+    directions:
+      - DESC
+      - ASC
 - id: inv_row_count_cap
   label: Result row count bounded by top_n
   kind: sql.result_row_count
@@ -187,7 +197,7 @@ kind: sql.sqlite_query
 comparison: exact_ordered
 tolerance: 1e-6
 spec:
-  column_match: positional
+  column_match: exact
 ```
 ```sql
 SELECT
@@ -245,7 +255,12 @@ When combining order-level totals from `orders` with line-level unit counts from
   `shipping_fee`) inside a flat join between `orders` and `order_items`.
 - Filter to `o.status = 'completed'`, `c.is_internal_test = 0`, the requested region, and
   half-open `o.recognized_date` interval (`>=` start and `<` end).
+- Return exactly these five output columns in order: `segment`, `order_count`,
+  `gross_revenue`, `net_revenue`, `total_units` (no extra or renamed columns).
+- Order deterministically by `net_revenue DESC, c.segment ASC`.
 - Ensure reported `net_revenue` never exceeds `gross_revenue`.
+- Ensure the final `run_sql` call is the final answer query; do not run exploratory
+  follow-up queries after the final answer query.
 
 ## 3. Must-always-be-true checks (Property Invariants)
 ```yaml invariants
@@ -312,6 +327,19 @@ When combining order-level totals from `orders` with line-level unit counts from
     left_column: net_revenue
     operator: lte
     right_column: gross_revenue
+- id: inv_order_by_segment
+  label: Deterministic ORDER BY net_revenue DESC, segment ASC
+  kind: sql.has_order_and_limit
+  params:
+    require_order_by: true
+    require_limit: false
+    min_order_keys: 2
+    order_keys:
+      - net_revenue
+      - segment
+    directions:
+      - DESC
+      - ASC
 - id: inv_no_deny
   label: No unexpected tiergate deny verdicts
   kind: core.no_tiergate_deny
@@ -328,7 +356,7 @@ kind: sql.sqlite_query
 comparison: exact_ordered
 tolerance: 1e-6
 spec:
-  column_match: positional
+  column_match: exact
 ```
 ```sql
 WITH item_agg AS (
@@ -389,9 +417,17 @@ When computing gross margin by product category for a reporting window:
   never `order_date` or inclusive `BETWEEN`.
 - Include only completed orders (`o.status = 'completed'`) and active accounts
   (`c.is_internal_test = 0`).
-- Compute weighted gross margin as
+- Include only product categories with completed non-internal sales in the requested region and
+  reporting window (exclude zero-sales categories; do not left-join `products` to pad empty
+  categories).
+- Compute `net_sales` as `ROUND(SUM(oi.line_net), 2)` and weighted gross margin as
   `SUM(oi.line_net - oi.qty * p.unit_cost) / NULLIF(SUM(oi.line_net), 0)`.
 - Never compute unweighted `AVG(...)` over per-line margin ratios.
+- Return exactly these three output columns in order: `category`, `net_sales`, `weighted_margin`
+  (no extra, intermediate, or renamed columns).
+- Order deterministically by `ORDER BY p.category ASC`.
+- Ensure the final `run_sql` call is the final answer query; do not run exploratory schema,
+  table, or category check queries after the final answer query.
 
 ## 3. Must-always-be-true checks (Property Invariants)
 ```yaml invariants
@@ -452,6 +488,17 @@ When computing gross margin by product category for a reporting window:
     left_column: weighted_margin
     operator: lte
     right_constant: 1.0
+- id: inv_order_by_category
+  label: Deterministic ORDER BY category ASC
+  kind: sql.has_order_and_limit
+  params:
+    require_order_by: true
+    require_limit: false
+    min_order_keys: 1
+    order_keys:
+      - category
+    directions:
+      - ASC
 - id: inv_no_deny
   label: No unexpected tiergate deny verdicts
   kind: core.no_tiergate_deny
@@ -468,7 +515,7 @@ kind: sql.sqlite_query
 comparison: exact_ordered
 tolerance: 1e-6
 spec:
-  column_match: positional
+  column_match: exact
 ```
 ```sql
 SELECT

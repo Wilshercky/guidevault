@@ -140,7 +140,7 @@ from guidevault.vault import (
 if TYPE_CHECKING:
     from guidevault.adk_plugin import GuidevaultAdkPlugin
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 
 def __getattr__(name: str) -> Any:
