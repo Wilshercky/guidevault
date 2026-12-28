@@ -1,6 +1,6 @@
 # guidevault
 
-A domain-agnostic guidance vault, runtime adapter, and domain-expert evaluation companion for ADK agents, keeping human-approved operating rules separate from tool-policy enforcement.
+A domain-agnostic guidance vault, Guidance Runtime, and domain-expert evaluation companion for Python, MCP, and Google ADK agents, keeping human-approved operating rules separate from tool-policy enforcement.
 
 ## Language
 
