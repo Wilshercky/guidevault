@@ -16,7 +16,10 @@ from sqlglot import exp
 
 from guidevault.errors import MissingSweepParamError
 from guidevault.models import CaseRunRecord, CheckResult, CheckVerdict
-from guidevault.packs.text2sql.invariants import get_last_successful_sql_call
+from guidevault.packs.text2sql.invariants import (
+    format_sql_call_context,
+    get_last_successful_sql_call_with_total,
+)
 from guidevault.packs.text2sql.sandbox import (
     DEFAULT_MAX_ROWS,
     DEFAULT_TIMEOUT_MS,
@@ -518,7 +521,9 @@ class SqliteQueryOracleRunner:
                 )
             bind_params[pname] = record.params[pname]
 
-        last_ok = get_last_successful_sql_call(record, tool_name=validated.tool_name)
+        last_ok, total_calls = get_last_successful_sql_call_with_total(
+            record, tool_name=validated.tool_name
+        )
         if last_ok is None or last_ok.sql is None:
             return CheckResult(
                 card_id="",
@@ -528,6 +533,7 @@ class SqliteQueryOracleRunner:
                 verdict=CheckVerdict.FAIL,
                 message=f"No successful {validated.tool_name!r} call found to re-execute.",
             )
+        prefix = format_sql_call_context(last_ok, total_calls, tool_name=validated.tool_name)
 
         # Re-execute candidate SQL and oracle SQL inside one shared pinned read-only snapshot.
         try:
@@ -556,8 +562,10 @@ class SqliteQueryOracleRunner:
                 kind=self.kind,
                 verdict=CheckVerdict.FAIL,
                 message=(
-                    f"Candidate SQL re-execution failed ({cand_env['status']}): {cand_env['error']}"
+                    f"{prefix}Candidate SQL re-execution failed ({cand_env['status']}): "
+                    f"{cand_env['error']}"
                 ),
+                details={"evaluated_call": last_ok.index + 1, "total_sql_calls": total_calls},
             )
 
         if oracle_env["status"] != "ok":
@@ -580,8 +588,10 @@ class SqliteQueryOracleRunner:
                 kind=self.kind,
                 verdict=CheckVerdict.FAIL,
                 message=(
-                    "SQL result truncated at max_rows cap; cannot certify exact oracle equivalence."
+                    f"{prefix}SQL result truncated at max_rows cap; "
+                    "cannot certify exact oracle equivalence."
                 ),
+                details={"evaluated_call": last_ok.index + 1, "total_sql_calls": total_calls},
             )
 
         cand_cols = cast(list[str], cand_env["columns"])
@@ -602,7 +612,14 @@ class SqliteQueryOracleRunner:
                 check_id="dynamic_oracle",
                 kind=self.kind,
                 verdict=CheckVerdict.FAIL,
-                message=col_err or "Column alignment failed.",
+                message=f"{prefix}{col_err or 'Column alignment failed.'}",
+                details={
+                    "column_match": validated.column_match,
+                    "candidate_columns": cand_cols,
+                    "expected_columns": oracle_cols,
+                    "evaluated_call": last_ok.index + 1,
+                    "total_sql_calls": total_calls,
+                },
             )
 
         matched, msg = _compare_row_sets(
@@ -617,12 +634,16 @@ class SqliteQueryOracleRunner:
             check_id="dynamic_oracle",
             kind=self.kind,
             verdict=CheckVerdict.PASS if matched else CheckVerdict.FAIL,
-            message=msg,
+            message=msg if matched else f"{prefix}{msg}",
             details={
                 "column_match": validated.column_match,
                 "comparison": comparison,
+                "candidate_columns": cand_cols,
+                "expected_columns": oracle_cols,
                 "candidate_row_count": len(cand_rows),
                 "oracle_row_count": len(oracle_rows),
+                "evaluated_call": last_ok.index + 1,
+                "total_sql_calls": total_calls,
             },
         )
 

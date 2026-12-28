@@ -1,8 +1,8 @@
 # guidevault
 
-> **Private Pre-Release Notice:** `Wilshercky/guidevault` is currently private and pre-release (`v0.1.0`; not yet published to PyPI). Keep repository visibility private, use feature-branch pull requests targeting `main`, and never merge directly to `main`.
+> **Private Pre-Release Notice:** `Wilshercky/guidevault` is currently private and pre-release (`v0.1.1`; not yet published to PyPI). Keep repository visibility private, use feature-branch pull requests targeting `main`, and never merge directly to `main`.
 
-`guidevault` is a domain-agnostic **Guidance Vault**, runtime ADK adapter, and domain-expert evaluation companion for Google ADK agents (`google-adk==2.17.1`), keeping human-approved operating rules separate from tool-policy enforcement (`tiergate[adk]==0.4.0`).
+`guidevault` is a domain-agnostic **Guidance Vault**, runtime ADK adapter, and domain-expert evaluation companion for Google ADK agents (`google-adk==2.17.1`), keeping human-approved operating rules separate from tool-policy enforcement (`tiergate[adk]==0.5.0`).
 
 See [GLOSSARY.md](GLOSSARY.md) for the canonical 10-term domain language and [docs/adr/](docs/adr/) for locked architectural decisions (`ADR-0001` through `ADR-0004`).
 
@@ -28,7 +28,7 @@ uv sync --frozen --extra text2sql --group dev
    - Split-mutability 6-folder **Guidance Vault** (`world/`, `guidance/`, `retros/`, `inbox/`, CLI-owned `evalsets/`, and append-only `state/approvals.jsonl`) with `VAULT-RULES.md`.
    - Canonical SHA-256 `spec_hash` verification over semantic frontmatter + normalized Markdown body; active **Guidance Card**s fail closed with `TAMPER_OR_UNAPPROVED` if unapproved, revoked, or edited on disk.
    - Five fail-closed vault lint guards covering schema/IDs, approval freshness, parametric rules, clean-room hygiene, and path/symlink fences.
-   - Sibling `GuidevaultAdkPlugin` (`BasePlugin`) registered ahead of frozen `tiergate[adk]==0.4.0` via `App(plugins=[guidevault_plugin, tiergate_plugin])`, injecting hash-verified **Guidance Card**s in `before_model_callback` without mutating `session.state`.
+   - Sibling `GuidevaultAdkPlugin` (`BasePlugin`) registered ahead of frozen `tiergate[adk]==0.5.0` via `App(plugins=[guidevault_plugin, tiergate_plugin])`, injecting hash-verified **Guidance Card**s in `before_model_callback` without mutating `session.state`.
 
 2. **M2 — Sanitized Trace Capture, Static HTML Viewer & Review Note Seeder**
    - `invocation_id`-keyed sanitized trace capture: `on_event_callback` buffers sanitized events in memory during an invocation; explicit `save_trace(...)` / `save_invocation_trace(...)` persists `state/traces/<invocation_id>.json`, and the trace loader reads `state/traces.jsonl` as a fallback when the per-invocation JSON file is absent.

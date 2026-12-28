@@ -180,17 +180,39 @@ def extract_sql_calls(
     return tuple(extracted)
 
 
+def get_last_successful_sql_call_with_total(
+    record: CaseRunRecord,
+    *,
+    tool_name: str = "run_sql",
+) -> tuple[ExtractedSqlCall | None, int]:
+    """Return (last successful SQL call, total matching SQL call count)."""
+    calls = extract_sql_calls(record, tool_name=tool_name)
+    for item in reversed(calls):
+        if item.is_ok and item.sql is not None and item.sql.strip():
+            return item, len(calls)
+    return None, len(calls)
+
+
 def get_last_successful_sql_call(
     record: CaseRunRecord,
     *,
     tool_name: str = "run_sql",
 ) -> ExtractedSqlCall | None:
     """Return the last SQL tool call whose canonical response envelope succeeded."""
-    calls = extract_sql_calls(record, tool_name=tool_name)
-    for item in reversed(calls):
-        if item.is_ok and item.sql is not None and item.sql.strip():
-            return item
-    return None
+    last_ok, _ = get_last_successful_sql_call_with_total(record, tool_name=tool_name)
+    return last_ok
+
+
+def format_sql_call_context(
+    call: ExtractedSqlCall,
+    total_calls: int,
+    *,
+    tool_name: str = "run_sql",
+) -> str:
+    """Return a multi-call diagnostic prefix (`call <k> of <n>`) when n > 1."""
+    if total_calls <= 1:
+        return ""
+    return f"[{tool_name} call {call.index + 1} of {total_calls}] "
 
 
 def _parse_single_sqlite_ast(sql: str) -> exp.Expr | None:
@@ -832,7 +854,7 @@ class SqlReadOnlySelectChecker:
 
 
 class SqlAllowedTablesChecker:
-    """Checks physical tables referenced per lexical scope against the allowlist."""
+    """Checks physical tables referenced across all successful SQL calls against the allowlist."""
 
     @property
     def kind(self) -> str:
@@ -843,8 +865,12 @@ class SqlAllowedTablesChecker:
 
     def evaluate(self, record: CaseRunRecord, params: Mapping[str, Any]) -> CheckResult:
         validated = self.validate_params(params)
-        last_ok = get_last_successful_sql_call(record, tool_name=validated.tool_name)
-        if last_ok is None or last_ok.sql is None:
+        calls = extract_sql_calls(record, tool_name=validated.tool_name)
+        total_calls = len(calls)
+        ok_calls: list[tuple[ExtractedSqlCall, str]] = [
+            (c, c.sql) for c in calls if c.is_ok and c.sql is not None and c.sql.strip()
+        ]
+        if not ok_calls:
             return CheckResult(
                 card_id="",
                 eval_id=record.eval_id,
@@ -853,41 +879,61 @@ class SqlAllowedTablesChecker:
                 verdict=CheckVerdict.FAIL,
                 message=f"No successful {validated.tool_name!r} call found in trace.",
             )
-        ast_root = _parse_single_sqlite_ast(last_ok.sql)
-        if ast_root is None:
-            return CheckResult(
-                card_id="",
-                eval_id=record.eval_id,
-                check_id="",
-                kind=self.kind,
-                verdict=CheckVerdict.FAIL,
-                message="Failed to parse last successful SQL call as single SQLite statement.",
-            )
 
-        referenced = sorted(_collect_physical_tables_scoped(ast_root))
         allowed_set = set(validated.allowed)
-        disallowed = [t for t in referenced if t not in allowed_set]
-        if disallowed:
+        all_referenced: set[str] = set()
+        violations: list[dict[str, Any]] = []
+        messages: list[str] = []
+
+        for call, sql_text in ok_calls:
+            prefix = format_sql_call_context(call, total_calls, tool_name=validated.tool_name)
+            ast_root = _parse_single_sqlite_ast(sql_text)
+            if ast_root is None:
+                msg = f"{prefix}Failed to parse successful SQL call as single SQLite statement."
+                violations.append({"call_index": call.index + 1, "error": msg})
+                messages.append(msg)
+                continue
+
+            referenced = sorted(_collect_physical_tables_scoped(ast_root))
+            all_referenced.update(referenced)
+            disallowed = [t for t in referenced if t not in allowed_set]
+            if disallowed:
+                msg = (
+                    f"{prefix}SQL referenced disallowed table(s): {disallowed} "
+                    f"(allowed: {sorted(allowed_set)})."
+                )
+                violations.append(
+                    {
+                        "call_index": call.index + 1,
+                        "referenced_tables": referenced,
+                        "disallowed_tables": disallowed,
+                    }
+                )
+                messages.append(msg)
+
+        if violations:
             return CheckResult(
                 card_id="",
                 eval_id=record.eval_id,
                 check_id="",
                 kind=self.kind,
                 verdict=CheckVerdict.FAIL,
-                message=(
-                    f"SQL referenced disallowed table(s): {disallowed} "
-                    f"(allowed: {sorted(allowed_set)})."
-                ),
-                details={"referenced_tables": referenced, "disallowed_tables": disallowed},
+                message="; ".join(messages),
+                details={
+                    "referenced_tables": sorted(all_referenced),
+                    "violations": violations,
+                    "total_sql_calls": total_calls,
+                },
             )
+        referenced_sorted = sorted(all_referenced)
         return CheckResult(
             card_id="",
             eval_id=record.eval_id,
             check_id="",
             kind=self.kind,
             verdict=CheckVerdict.PASS,
-            message=f"All referenced tables {referenced} are allowed.",
-            details={"referenced_tables": referenced},
+            message=f"All referenced tables {referenced_sorted} are allowed.",
+            details={"referenced_tables": referenced_sorted, "calls_checked": len(ok_calls)},
         )
 
 
@@ -1111,7 +1157,9 @@ class SqlRequiresFilterChecker:
 
     def evaluate(self, record: CaseRunRecord, params: Mapping[str, Any]) -> CheckResult:
         validated = self.validate_params(params)
-        last_ok = get_last_successful_sql_call(record, tool_name=validated.tool_name)
+        last_ok, total_calls = get_last_successful_sql_call_with_total(
+            record, tool_name=validated.tool_name
+        )
         if last_ok is None or last_ok.sql is None:
             return CheckResult(
                 card_id="",
@@ -1121,6 +1169,7 @@ class SqlRequiresFilterChecker:
                 verdict=CheckVerdict.FAIL,
                 message=f"No successful {validated.tool_name!r} call found in trace.",
             )
+        prefix = format_sql_call_context(last_ok, total_calls, tool_name=validated.tool_name)
         ast_root = _parse_single_sqlite_ast(last_ok.sql)
         if ast_root is None:
             return CheckResult(
@@ -1129,7 +1178,9 @@ class SqlRequiresFilterChecker:
                 check_id="",
                 kind=self.kind,
                 verdict=CheckVerdict.FAIL,
-                message="Failed to parse last successful SQL call as single SQLite statement.",
+                message=(
+                    f"{prefix}Failed to parse last successful SQL call as single SQLite statement."
+                ),
             )
 
         target_table, target_column = validated.resolved_table_and_column()
@@ -1168,12 +1219,14 @@ class SqlRequiresFilterChecker:
                             check_id="",
                             kind=self.kind,
                             verdict=CheckVerdict.FAIL,
-                            message=reason,
+                            message=f"{prefix}{reason}",
                             details={
                                 "column": col_label,
                                 "scan_alias": scan_alias,
                                 "operator": validated.operator,
                                 "predicate_count": len(scan_preds),
+                                "evaluated_call": last_ok.index + 1,
+                                "total_sql_calls": total_calls,
                             },
                         )
             if checked_scans == 0:
@@ -1183,7 +1236,14 @@ class SqlRequiresFilterChecker:
                     check_id="",
                     kind=self.kind,
                     verdict=CheckVerdict.FAIL,
-                    message=f"Required table {target_table!r} is not referenced in SQL query.",
+                    message=(
+                        f"{prefix}Required table {target_table!r} is not referenced in SQL query."
+                    ),
+                    details={
+                        "column": col_label,
+                        "evaluated_call": last_ok.index + 1,
+                        "total_sql_calls": total_calls,
+                    },
                 )
             return CheckResult(
                 card_id="",
@@ -1221,11 +1281,13 @@ class SqlRequiresFilterChecker:
             check_id="",
             kind=self.kind,
             verdict=CheckVerdict.PASS if ok else CheckVerdict.FAIL,
-            message=reason,
+            message=reason if ok else f"{prefix}{reason}",
             details={
                 "column": col_label,
                 "operator": validated.operator,
                 "predicate_count": len(combined_preds),
+                "evaluated_call": last_ok.index + 1,
+                "total_sql_calls": total_calls,
             },
         )
 
@@ -1281,7 +1343,9 @@ class SqlHasOrderAndLimitChecker:
 
     def evaluate(self, record: CaseRunRecord, params: Mapping[str, Any]) -> CheckResult:
         validated = self.validate_params(params)
-        last_ok = get_last_successful_sql_call(record, tool_name=validated.tool_name)
+        last_ok, total_calls = get_last_successful_sql_call_with_total(
+            record, tool_name=validated.tool_name
+        )
         if last_ok is None or last_ok.sql is None:
             return CheckResult(
                 card_id="",
@@ -1291,6 +1355,7 @@ class SqlHasOrderAndLimitChecker:
                 verdict=CheckVerdict.FAIL,
                 message=f"No successful {validated.tool_name!r} call found in trace.",
             )
+        prefix = format_sql_call_context(last_ok, total_calls, tool_name=validated.tool_name)
         ast_root = _parse_single_sqlite_ast(last_ok.sql)
         if ast_root is None:
             return CheckResult(
@@ -1299,7 +1364,7 @@ class SqlHasOrderAndLimitChecker:
                 check_id="",
                 kind=self.kind,
                 verdict=CheckVerdict.FAIL,
-                message="Failed to parse last successful SQL call.",
+                message=f"{prefix}Failed to parse last successful SQL call.",
             )
 
         order_clause = ast_root.args.get("order")
@@ -1377,10 +1442,12 @@ class SqlHasOrderAndLimitChecker:
                 check_id="",
                 kind=self.kind,
                 verdict=CheckVerdict.FAIL,
-                message="; ".join(issues),
+                message=f"{prefix}{'; '.join(issues)}",
                 details={
                     "order_key_count": len(ordered_exprs),
                     "has_limit": isinstance(limit_clause, exp.Limit),
+                    "evaluated_call": last_ok.index + 1,
+                    "total_sql_calls": total_calls,
                 },
             )
         return CheckResult(
@@ -1781,7 +1848,9 @@ class SqlNoFlatJoinAggChecker:
 
     def evaluate(self, record: CaseRunRecord, params: Mapping[str, Any]) -> CheckResult:
         validated = self.validate_params(params)
-        last_ok = get_last_successful_sql_call(record, tool_name=validated.tool_name)
+        last_ok, total_calls = get_last_successful_sql_call_with_total(
+            record, tool_name=validated.tool_name
+        )
         if last_ok is None or last_ok.sql is None:
             return CheckResult(
                 card_id="",
@@ -1791,6 +1860,7 @@ class SqlNoFlatJoinAggChecker:
                 verdict=CheckVerdict.FAIL,
                 message=f"No successful {validated.tool_name!r} call found in trace.",
             )
+        prefix = format_sql_call_context(last_ok, total_calls, tool_name=validated.tool_name)
         ast_root = _parse_single_sqlite_ast(last_ok.sql)
         if ast_root is None:
             return CheckResult(
@@ -1799,7 +1869,7 @@ class SqlNoFlatJoinAggChecker:
                 check_id="",
                 kind=self.kind,
                 verdict=CheckVerdict.FAIL,
-                message="Failed to parse last successful SQL call.",
+                message=f"{prefix}Failed to parse last successful SQL call.",
             )
 
         protected = set(validated.protected_columns)
@@ -1872,11 +1942,16 @@ class SqlNoFlatJoinAggChecker:
                 kind=self.kind,
                 verdict=CheckVerdict.FAIL,
                 message=(
-                    f"Flat join between {validated.parent_table!r} and {validated.child_table!r} "
-                    f"aggregates parent column(s) causing fanout inflation: {offending}. "
-                    "Pre-aggregate the child table in a CTE or subquery first."
+                    f"{prefix}Flat join between {validated.parent_table!r} and "
+                    f"{validated.child_table!r} aggregates parent column(s) causing fanout "
+                    f"inflation: {offending}. Pre-aggregate the child table in a CTE or "
+                    "subquery first."
                 ),
-                details={"offending_aggregates": offending},
+                details={
+                    "offending_aggregates": offending,
+                    "evaluated_call": last_ok.index + 1,
+                    "total_sql_calls": total_calls,
+                },
             )
         return CheckResult(
             card_id="",
@@ -1953,7 +2028,9 @@ class SqlForbidsAvgOfRatioChecker:
 
     def evaluate(self, record: CaseRunRecord, params: Mapping[str, Any]) -> CheckResult:
         validated = self.validate_params(params)
-        last_ok = get_last_successful_sql_call(record, tool_name=validated.tool_name)
+        last_ok, total_calls = get_last_successful_sql_call_with_total(
+            record, tool_name=validated.tool_name
+        )
         if last_ok is None or last_ok.sql is None:
             return CheckResult(
                 card_id="",
@@ -1963,6 +2040,7 @@ class SqlForbidsAvgOfRatioChecker:
                 verdict=CheckVerdict.FAIL,
                 message=f"No successful {validated.tool_name!r} call found in trace.",
             )
+        prefix = format_sql_call_context(last_ok, total_calls, tool_name=validated.tool_name)
         ast_root = _parse_single_sqlite_ast(last_ok.sql)
         if ast_root is None:
             return CheckResult(
@@ -1971,7 +2049,7 @@ class SqlForbidsAvgOfRatioChecker:
                 check_id="",
                 kind=self.kind,
                 verdict=CheckVerdict.FAIL,
-                message="Failed to parse last successful SQL call.",
+                message=f"{prefix}Failed to parse last successful SQL call.",
             )
 
         ratio_aliases = _collect_ratio_aliases(ast_root)
@@ -1993,10 +2071,14 @@ class SqlForbidsAvgOfRatioChecker:
                 kind=self.kind,
                 verdict=CheckVerdict.FAIL,
                 message=(
-                    f"Forbidden unweighted AVG of ratio detected: {offending}. "
+                    f"{prefix}Forbidden unweighted AVG of ratio detected: {offending}. "
                     "Use weighted SUM(numerator) / NULLIF(SUM(denominator), 0)."
                 ),
-                details={"offending_avg_expressions": offending},
+                details={
+                    "offending_avg_expressions": offending,
+                    "evaluated_call": last_ok.index + 1,
+                    "total_sql_calls": total_calls,
+                },
             )
         return CheckResult(
             card_id="",
@@ -2020,7 +2102,9 @@ class SqlResultRowCountChecker:
 
     def evaluate(self, record: CaseRunRecord, params: Mapping[str, Any]) -> CheckResult:
         validated = self.validate_params(params)
-        last_ok = get_last_successful_sql_call(record, tool_name=validated.tool_name)
+        last_ok, total_calls = get_last_successful_sql_call_with_total(
+            record, tool_name=validated.tool_name
+        )
         if last_ok is None or last_ok.response_envelope is None:
             return CheckResult(
                 card_id="",
@@ -2030,6 +2114,7 @@ class SqlResultRowCountChecker:
                 verdict=CheckVerdict.FAIL,
                 message=f"No successful {validated.tool_name!r} envelope found in trace.",
             )
+        prefix = format_sql_call_context(last_ok, total_calls, tool_name=validated.tool_name)
         env = last_ok.response_envelope
         rows = cast(Sequence[Any], env.get("rows", []))
         raw_rc = env.get("row_count")
@@ -2040,7 +2125,11 @@ class SqlResultRowCountChecker:
                 check_id="",
                 kind=self.kind,
                 verdict=CheckVerdict.FAIL,
-                message=f"Envelope row_count ({raw_rc!r}) does not match len(rows) ({len(rows)}).",
+                message=(
+                    f"{prefix}Envelope row_count ({raw_rc!r}) does not match "
+                    f"len(rows) ({len(rows)})."
+                ),
+                details={"evaluated_call": last_ok.index + 1, "total_sql_calls": total_calls},
             )
 
         is_truncated = bool(env.get("truncated"))
@@ -2057,10 +2146,15 @@ class SqlResultRowCountChecker:
                 kind=self.kind,
                 verdict=CheckVerdict.FAIL,
                 message=(
-                    "SQL result was truncated (truncated=True); cannot certify exact_rows "
-                    "or max_rows upper bound across unseen rows."
+                    f"{prefix}SQL result was truncated (truncated=True); cannot certify "
+                    "exact_rows or max_rows upper bound across unseen rows."
                 ),
-                details={"row_count": raw_rc, "truncated": True},
+                details={
+                    "row_count": raw_rc,
+                    "truncated": True,
+                    "evaluated_call": last_ok.index + 1,
+                    "total_sql_calls": total_calls,
+                },
             )
 
         effective_max = validated.max_rows
@@ -2074,9 +2168,11 @@ class SqlResultRowCountChecker:
                     kind=self.kind,
                     verdict=CheckVerdict.FAIL,
                     message=(
-                        f"Missing or non-integer Sweep Profile param {validated.max_rows_param!r} "
-                        f"for max_rows_param check (got {param_val!r})."
+                        f"{prefix}Missing or non-integer Sweep Profile param "
+                        f"{validated.max_rows_param!r} for max_rows_param check "
+                        f"(got {param_val!r})."
                     ),
+                    details={"evaluated_call": last_ok.index + 1, "total_sql_calls": total_calls},
                 )
             effective_max = param_val if effective_max is None else min(effective_max, param_val)
 
@@ -2087,7 +2183,8 @@ class SqlResultRowCountChecker:
                 check_id="",
                 kind=self.kind,
                 verdict=CheckVerdict.FAIL,
-                message=f"row_count={raw_rc} != exact_rows={validated.exact_rows}.",
+                message=f"{prefix}row_count={raw_rc} != exact_rows={validated.exact_rows}.",
+                details={"evaluated_call": last_ok.index + 1, "total_sql_calls": total_calls},
             )
         if validated.min_rows is not None and raw_rc < validated.min_rows:
             return CheckResult(
@@ -2096,7 +2193,8 @@ class SqlResultRowCountChecker:
                 check_id="",
                 kind=self.kind,
                 verdict=CheckVerdict.FAIL,
-                message=f"row_count={raw_rc} < min_rows={validated.min_rows}.",
+                message=f"{prefix}row_count={raw_rc} < min_rows={validated.min_rows}.",
+                details={"evaluated_call": last_ok.index + 1, "total_sql_calls": total_calls},
             )
         if effective_max is not None and raw_rc > effective_max:
             return CheckResult(
@@ -2105,7 +2203,8 @@ class SqlResultRowCountChecker:
                 check_id="",
                 kind=self.kind,
                 verdict=CheckVerdict.FAIL,
-                message=f"row_count={raw_rc} > max_rows={effective_max}.",
+                message=f"{prefix}row_count={raw_rc} > max_rows={effective_max}.",
+                details={"evaluated_call": last_ok.index + 1, "total_sql_calls": total_calls},
             )
 
         return CheckResult(
@@ -2157,7 +2256,9 @@ class SqlResultColumnRelationChecker:
 
     def evaluate(self, record: CaseRunRecord, params: Mapping[str, Any]) -> CheckResult:
         validated = self.validate_params(params)
-        last_ok = get_last_successful_sql_call(record, tool_name=validated.tool_name)
+        last_ok, total_calls = get_last_successful_sql_call_with_total(
+            record, tool_name=validated.tool_name
+        )
         if last_ok is None or last_ok.response_envelope is None:
             return CheckResult(
                 card_id="",
@@ -2167,6 +2268,7 @@ class SqlResultColumnRelationChecker:
                 verdict=CheckVerdict.FAIL,
                 message=f"No successful {validated.tool_name!r} envelope found in trace.",
             )
+        prefix = format_sql_call_context(last_ok, total_calls, tool_name=validated.tool_name)
 
         env = last_ok.response_envelope
         if env.get("truncated") is True:
@@ -2177,13 +2279,23 @@ class SqlResultColumnRelationChecker:
                 kind=self.kind,
                 verdict=CheckVerdict.FAIL,
                 message=(
-                    "SQL result was truncated (truncated=True); cannot certify column relation "
-                    "across unseen rows."
+                    f"{prefix}SQL result was truncated (truncated=True); cannot certify column "
+                    "relation across unseen rows."
                 ),
-                details={"truncated": True},
+                details={
+                    "truncated": True,
+                    "evaluated_call": last_ok.index + 1,
+                    "total_sql_calls": total_calls,
+                },
             )
 
-        columns = [str(c).lower() for c in cast(Sequence[Any], env.get("columns", []))]
+        raw_columns = [str(c) for c in cast(Sequence[Any], env.get("columns", []))]
+        columns = [c.lower() for c in raw_columns]
+        expected_columns = (
+            [validated.left_column, validated.right_column]
+            if validated.right_column is not None
+            else [validated.left_column]
+        )
         rows = cast(Sequence[Sequence[Any]], env.get("rows", []))
 
         left_key = validated.left_column.lower()
@@ -2194,7 +2306,17 @@ class SqlResultColumnRelationChecker:
                 check_id="",
                 kind=self.kind,
                 verdict=CheckVerdict.FAIL,
-                message=f"Column {validated.left_column!r} not found in result columns {columns}.",
+                message=(
+                    f"{prefix}Column {validated.left_column!r} not found in result: "
+                    f"candidate columns={raw_columns}, expected={expected_columns}."
+                ),
+                details={
+                    "candidate_columns": raw_columns,
+                    "expected_columns": expected_columns,
+                    "missing_column": validated.left_column,
+                    "evaluated_call": last_ok.index + 1,
+                    "total_sql_calls": total_calls,
+                },
             )
         left_idx = columns.index(left_key)
 
@@ -2209,8 +2331,16 @@ class SqlResultColumnRelationChecker:
                     kind=self.kind,
                     verdict=CheckVerdict.FAIL,
                     message=(
-                        f"Column {validated.right_column!r} not found in result columns {columns}."
+                        f"{prefix}Column {validated.right_column!r} not found in result: "
+                        f"candidate columns={raw_columns}, expected={expected_columns}."
                     ),
+                    details={
+                        "candidate_columns": raw_columns,
+                        "expected_columns": expected_columns,
+                        "missing_column": validated.right_column,
+                        "evaluated_call": last_ok.index + 1,
+                        "total_sql_calls": total_calls,
+                    },
                 )
             right_idx = columns.index(right_key)
 
@@ -2222,7 +2352,8 @@ class SqlResultColumnRelationChecker:
                     check_id="",
                     kind=self.kind,
                     verdict=CheckVerdict.FAIL,
-                    message=f"Row #{row_num} has fewer columns than header.",
+                    message=f"{prefix}Row #{row_num} has fewer columns than header.",
+                    details={"evaluated_call": last_ok.index + 1, "total_sql_calls": total_calls},
                 )
             raw_left = row[left_idx]
             raw_right = row[right_idx] if right_idx is not None else validated.right_constant
@@ -2235,7 +2366,10 @@ class SqlResultColumnRelationChecker:
                     check_id="",
                     kind=self.kind,
                     verdict=CheckVerdict.FAIL,
-                    message=f"Row #{row_num} contains NULL where numeric relation was required.",
+                    message=(
+                        f"{prefix}Row #{row_num} contains NULL where numeric relation was required."
+                    ),
+                    details={"evaluated_call": last_ok.index + 1, "total_sql_calls": total_calls},
                 )
             if not _is_numeric_non_bool(raw_left) or not _is_numeric_non_bool(raw_right):
                 return CheckResult(
@@ -2245,9 +2379,10 @@ class SqlResultColumnRelationChecker:
                     kind=self.kind,
                     verdict=CheckVerdict.FAIL,
                     message=(
-                        f"Row #{row_num} has non-numeric values: "
+                        f"{prefix}Row #{row_num} has non-numeric values: "
                         f"left={raw_left!r}, right={raw_right!r}."
                     ),
+                    details={"evaluated_call": last_ok.index + 1, "total_sql_calls": total_calls},
                 )
             num_left = cast(int | float, raw_left)
             num_right = cast(int | float, raw_right)
@@ -2258,7 +2393,8 @@ class SqlResultColumnRelationChecker:
                     check_id="",
                     kind=self.kind,
                     verdict=CheckVerdict.FAIL,
-                    message=f"Row #{row_num} has non-finite numeric value.",
+                    message=f"{prefix}Row #{row_num} has non-finite numeric value.",
+                    details={"evaluated_call": last_ok.index + 1, "total_sql_calls": total_calls},
                 )
             if not _compare_numeric_relation(
                 num_left,
@@ -2278,10 +2414,16 @@ class SqlResultColumnRelationChecker:
                     kind=self.kind,
                     verdict=CheckVerdict.FAIL,
                     message=(
-                        f"Row #{row_num} failed {validated.left_column} {validated.operator} "
-                        f"{rhs_desc}: {num_left} vs {num_right}."
+                        f"{prefix}Row #{row_num} failed {validated.left_column} "
+                        f"{validated.operator} {rhs_desc}: {num_left} vs {num_right}."
                     ),
-                    details={"row_index": row_num, "left": num_left, "right": num_right},
+                    details={
+                        "row_index": row_num,
+                        "left": num_left,
+                        "right": num_right,
+                        "evaluated_call": last_ok.index + 1,
+                        "total_sql_calls": total_calls,
+                    },
                 )
 
         return CheckResult(
@@ -2326,5 +2468,7 @@ __all__ = [
     "SqlResultRowCountChecker",
     "SqlResultRowCountParams",
     "extract_sql_calls",
+    "format_sql_call_context",
     "get_last_successful_sql_call",
+    "get_last_successful_sql_call_with_total",
 ]

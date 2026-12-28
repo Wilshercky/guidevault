@@ -55,8 +55,8 @@ EXPECTED_ADRS: tuple[str, ...] = (
 
 
 def test_version_and_companion_imports() -> None:
-    assert guidevault.__version__ == "0.1.0"
-    assert version("tiergate") == "0.4.0"
+    assert guidevault.__version__ == "0.1.1"
+    assert version("tiergate") == "0.5.0"
     assert version("google-adk") == "2.17.1"
     assert TiergateAdkPlugin is not None
     assert App is not None
@@ -151,7 +151,7 @@ def test_cli_version_and_m3_subcommands_fail_closed_without_args(
 ) -> None:
     assert cli_main(["--version"]) == 0
     captured = capsys.readouterr()
-    assert captured.out.strip() == "guidevault 0.1.0"
+    assert captured.out.strip() == "guidevault 0.1.1"
 
     assert cli_main(["compile"]) == int(EvalExitCode.ERROR)
     assert "compile" in capsys.readouterr().err

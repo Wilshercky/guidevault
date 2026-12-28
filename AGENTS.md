@@ -6,7 +6,7 @@ All human contributors and automated coding agents working on `Wilshercky/guidev
 
 - **Feature-branch PRs only (Option A):** Work on a dedicated feature branch and open a pull request targeting `main`. Never push, force-push, or merge directly to `main`.
 - **Private bootstrap:** Keep `Wilshercky/guidevault` private during bootstrap; never flip repository visibility.
-- **Frozen companion boundary:** Never modify `Wilshercky/tiergate` or bypass `tiergate[adk]==0.4.0` policy enforcement.
+- **Frozen companion boundary:** Never modify `Wilshercky/tiergate` or bypass `tiergate[adk]==0.5.0` policy enforcement.
 
 ## Architecture & Vocabulary
 

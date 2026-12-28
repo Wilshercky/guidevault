@@ -529,7 +529,7 @@ wheels = [
 
 [[package]]
 name = "guidevault"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "." }
 dependencies = [
     { name = "google-adk" },
@@ -558,7 +558,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.12,<3" },
     { name = "pyyaml", specifier = ">=6.0.2,<7" },
     { name = "sqlglot", marker = "extra == 'text2sql'", specifier = ">=25.0" },
-    { name = "tiergate", extras = ["adk"], specifier = "==0.4.0" },
+    { name = "tiergate", extras = ["adk"], specifier = "==0.5.0" },
 ]
 provides-extras = ["text2sql"]
 
@@ -1310,15 +1310,15 @@ wheels = [
 
 [[package]]
 name = "tiergate"
-version = "0.4.0"
+version = "0.5.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "google-genai" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/7d/e3/1a6633651003dfe701eb503e3f58e205a9cf38246390175bb80414a2e8ed/tiergate-0.4.0.tar.gz", hash = "sha256:ccfb6152b842b998f366baff52686205614643daec5bce1b2152467128abdecb", size = 623413, upload-time = "2026-12-27T13:01:36.571Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/f4/1e/f481e012aef48796839f8442cf46a45e63d15781b07e7b08f47168639d85/tiergate-0.5.0.tar.gz", hash = "sha256:4dbdac3ed79c17126dea74c46c17662f442dfd238e9ec51aee1ad1fef0ba26a3", size = 728673, upload-time = "2026-12-28T17:36:13.984Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/a0/14/7ff7b835e257ac3c89745b62804e69943ac9c520d9bd46c50eb90f5f3814/tiergate-0.4.0-py3-none-any.whl", hash = "sha256:097e3201ccdfea1733c6e6af5f19e2267e0dd37a60346935a5928c9b369afc1d", size = 129551, upload-time = "2026-12-27T13:01:35.164Z" },
+    { url = "https://files.pythonhosted.org/packages/88/03/5ce24ee7fe7ef5c4bfdbfc49c68f225f040842f86c900374d5c6f7c2400f/tiergate-0.5.0-py3-none-any.whl", hash = "sha256:74afa3921f90b78812bc6204689f2cdcbadfd81e7e9363151ae13550740b17c1", size = 150575, upload-time = "2026-12-28T17:36:12.727Z" },
 ]
 
 [package.optional-dependencies]
