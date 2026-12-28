@@ -381,6 +381,14 @@ def test_b3_demo_app_installed_wheel_positive_path(tmp_path: Path) -> None:
         pkg["version"] for pkg in lock_data["package"] if pkg.get("name") == "tiergate"
     )
 
+    dist_dir = REPO_ROOT / "dist"
+    dist_existed_before = dist_dir.exists()
+    dist_entries_before = (
+        sorted(p.name for p in dist_dir.iterdir())
+        if dist_existed_before and dist_dir.is_dir()
+        else []
+    )
+
     offline_env = {
         **os.environ,
         "GEMINI_API_KEY": "",
@@ -480,7 +488,9 @@ def test_b3_demo_app_installed_wheel_positive_path(tmp_path: Path) -> None:
         text=True,
     )
     assert smoke_proc.returncode == 0, smoke_proc.stderr
-    assert not (REPO_ROOT / "dist").exists()
+    assert dist_dir.exists() == dist_existed_before
+    if dist_existed_before and dist_dir.is_dir():
+        assert sorted(p.name for p in dist_dir.iterdir()) == dist_entries_before
 
 
 def _extract_publish_metadata_script() -> str:
@@ -591,6 +601,163 @@ def test_n2_publish_metadata_gate_rejects_extra_marker_and_unbounded_requirement
     assert proc_unbounded.returncode != 0, (
         "Expected metadata gate to reject unbounded 'google-adk;' requirement"
     )
+
+
+def test_r2_b1_importlib_dunder_annotations_targets_branches_and_forward_globals(
+    tmp_path: Path,
+) -> None:
+    from scripts.check_imports import check_source_tree
+
+    def _check_single(rel_path: str, code: str) -> list[str]:
+        case_dir = tmp_path / rel_path.replace("/", "_").replace(".", "_")
+        target = case_dir / "src" / "guidevault" / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(code, encoding="utf-8")
+        return check_source_tree(case_dir)
+
+    forbidden_cases: tuple[tuple[str, str], ...] = (
+        (
+            "importlib_dunder_fn.py",
+            "import importlib\n"
+            "def load_module() -> object:\n"
+            '    return importlib.__import__("mcp")\n',
+        ),
+        (
+            "from_importlib_dunder.py",
+            'from importlib import __import__ as imp\nimp("mcp")\n',
+        ),
+        (
+            "importlib_alias_dunder.py",
+            'import importlib as il\nil.__import__("mcp")\n',
+        ),
+        (
+            "assigned_importlib_dunder.py",
+            'import importlib\nimp = importlib.__import__\nimp("mcp")\n',
+        ),
+        (
+            "param_annotation.py",
+            'def f(x: __import__("mcp").ClientSession) -> None:\n    pass\n',
+        ),
+        (
+            "return_annotation.py",
+            'def f() -> __import__("mcp").ClientSession:\n    pass\n',
+        ),
+        (
+            "ann_assign.py",
+            'x: __import__("mcp").ClientSession\n',
+        ),
+        (
+            "assign_target.py",
+            '__import__("mcp").flag = True\n',
+        ),
+        (
+            "branch_type_checking.py",
+            "import importlib\n"
+            "from typing import TYPE_CHECKING\n"
+            'target = "mcp"\n'
+            "if TYPE_CHECKING:\n"
+            '    target = "math"\n'
+            "def load_module() -> object:\n"
+            "    return importlib.import_module(target)\n",
+        ),
+        (
+            "self_reassign_concat.py",
+            'import importlib\ntarget = "m"\ntarget = target + "cp"\n'
+            "importlib.import_module(target)\n",
+        ),
+        (
+            "mixed_fromlist.py",
+            'def f(dyn: str) -> object:\n    return __import__("google", fromlist=["adk", dyn])\n',
+        ),
+        (
+            "constant_fstring.py",
+            'import importlib\np = "m"\nimportlib.import_module(f"{p}cp")\n',
+        ),
+        (
+            "forward_global.py",
+            "import importlib\n"
+            "def f() -> object:\n"
+            "    return importlib.import_module(G)\n"
+            'G = "mcp"\n',
+        ),
+    )
+
+    for filename, snippet in forbidden_cases:
+        violations = _check_single(filename, snippet)
+        assert violations, f"Expected violation for {filename}, got []"
+
+    # Positive control: safe straight-line reassignment passes cleanly
+    safe_violations = _check_single(
+        "safe_reassign.py",
+        'import importlib\ntarget = "mcp"\ntarget = "math"\nimportlib.import_module(target)\n',
+    )
+    assert safe_violations == [], f"Unexpected violation for safe reassignment: {safe_violations}"
+
+
+def test_r2_b2_rejects_tool_uv_eval_and_forbidden_declarations(tmp_path: Path) -> None:
+    from scripts.check_imports import check_lockfile
+
+    lockfile = tmp_path / "uv.lock"
+    lockfile.write_text('version = 1\n[[package]]\nname = "pydantic"\n', encoding="utf-8")
+
+    uv_cases: tuple[tuple[str, str, str], ...] = (
+        (
+            "override_eval",
+            '[tool.uv]\noverride-dependencies = ["google-adk[eval]>=2.17"]\n',
+            "google-adk[eval]",
+        ),
+        (
+            "dev_deps_pandas",
+            '[tool.uv]\ndev-dependencies = ["pandas>=2.0"]\n',
+            "pandas",
+        ),
+        (
+            "extra_build_list",
+            '[tool.uv.extra-build-dependencies]\nguidevault = ["pandas"]\n',
+            "pandas",
+        ),
+        (
+            "extra_build_table",
+            '[tool.uv.extra-build-dependencies]\nguidevault = [{ requirement = "pandas" }]\n',
+            "pandas",
+        ),
+        (
+            "constraint_deps",
+            '[tool.uv]\nconstraint-dependencies = ["nltk>=3.8"]\n',
+            "nltk",
+        ),
+        (
+            "build_constraint_deps",
+            '[tool.uv]\nbuild-constraint-dependencies = ["openpyxl>=3.1"]\n',
+            "openpyxl",
+        ),
+        (
+            "dep_metadata",
+            '[[tool.uv.dependency-metadata]]\nname = "demo"\nrequires-dist = ["gepa>=0.1"]\n',
+            "gepa",
+        ),
+        (
+            "pip_override",
+            '[tool.uv.pip]\noverride-dependencies = ["rouge-score>=0.1"]\n',
+            "rouge-score",
+        ),
+        (
+            "sources_eval_pkg",
+            '[tool.uv.sources]\npandas = { index = "internal" }\n',
+            "pandas",
+        ),
+    )
+
+    for label, uv_toml, expected_token in uv_cases:
+        pp = tmp_path / f"pp_{label}.toml"
+        pp.write_text(
+            '[project]\nname = "guidevault"\ndependencies = ["pydantic>=2.12,<3"]\n\n' + uv_toml,
+            encoding="utf-8",
+        )
+        violations = check_lockfile(pp, lockfile)
+        assert any(expected_token in v for v in violations), (
+            f"Expected {expected_token!r} violation for {label}, got {violations}"
+        )
 
 
 @pytest.mark.skipif(
