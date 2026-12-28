@@ -47,3 +47,9 @@ _Avoid_: core module, plugin, template
 **Sweep Profile**:
 A reusable set of synthetic parameter slices (such as regions, time windows, or limits) used to expand one parametric Review Note into multi-slice evaluation cases without hard-coding literals into rules.
 _Avoid_: test matrix, hardcoded params, fixture rows
+
+### Runtime
+
+**Guidance Runtime**:
+The framework-agnostic runtime boundary that performs per-call SHA-256 verification, deterministic `[GUIDEVAULT_GUIDANCE]...[/GUIDEVAULT_GUIDANCE]` injection, and sanitized trace capture without mutating caller state.
+_Avoid_: middleware, prompt wrapper, session store
