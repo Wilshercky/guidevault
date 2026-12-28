@@ -1438,40 +1438,157 @@ def _validate_positive_limit_clause(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _OuterProjectionInfo:
+    """Normalized metadata for one outer SELECT projection item."""
+
+    output_name: str | None
+    is_direct_column: bool
+    proj_table: str | None
+    proj_col: str | None
+    body_sql: str
+
+
+def _extract_outer_projections(select: exp.Select) -> tuple[list[_OuterProjectionInfo], bool]:
+    """Return normalized outer projection metadata and whether SELECT includes a wildcard."""
+    projections: list[_OuterProjectionInfo] = []
+    has_star = False
+    for proj in select.expressions:
+        if isinstance(proj, exp.Star):
+            has_star = True
+            projections.append(
+                _OuterProjectionInfo(
+                    output_name=None,
+                    is_direct_column=False,
+                    proj_table=None,
+                    proj_col=None,
+                    body_sql=proj.sql("sqlite").lower(),
+                )
+            )
+            continue
+
+        output_name: str | None = None
+        if isinstance(proj, exp.Alias) and proj.alias:
+            output_name = proj.alias.lower()
+        elif isinstance(proj, exp.Column) and proj.name:
+            output_name = proj.name.lower()
+
+        raw_body = proj.this if isinstance(proj, exp.Alias) else proj
+        body = _unwrap_paren(raw_body) if isinstance(raw_body, exp.Expr) else None
+        if isinstance(body, exp.Column) and body.name:
+            proj_table = body.table.lower() if body.table else None
+            proj_col = body.name.lower()
+            is_direct_col = True
+        else:
+            proj_table = None
+            proj_col = None
+            is_direct_col = False
+
+        projections.append(
+            _OuterProjectionInfo(
+                output_name=output_name,
+                is_direct_column=is_direct_col,
+                proj_table=proj_table,
+                proj_col=proj_col,
+                body_sql=body.sql("sqlite").lower() if isinstance(body, exp.Expr) else "",
+            )
+        )
+    return projections, has_star
+
+
 def _resolve_order_expr_output_names(
     ord_expr: exp.Ordered,
     ast_root: exp.Expr,
 ) -> set[str]:
-    """Resolve an outer ORDER BY key expression to normalized unqualified column/alias name(s)."""
+    """Resolve an outer ORDER BY key against verified outer SELECT projections and sources."""
     raw_this = ord_expr.this
     if not isinstance(raw_this, exp.Expr):
         return set()
     inner = _unwrap_paren(raw_this)
 
-    if isinstance(inner, exp.Column) and inner.name:
-        return {inner.name.lower()}
-
+    target_select: exp.Select | None = None
+    is_set_operation = False
     if isinstance(ast_root, exp.Select):
-        proj_outputs = _projection_output_names(ast_root)
-        if (
-            isinstance(inner, exp.Literal)
-            and inner.is_number
-            and not inner.is_string
-            and _POSITIVE_INT_LITERAL_RE.match(str(inner.this))
-        ):
-            pos = int(str(inner.this))
-            if 1 <= pos <= len(proj_outputs):
-                return set(proj_outputs[pos - 1])
-            return set()
-        inner_sql = inner.sql("sqlite").lower()
-        resolved: set[str] = set()
-        for proj, out_names in zip(ast_root.expressions, proj_outputs, strict=True):
-            body = proj.this if isinstance(proj, exp.Alias) else proj
-            if isinstance(body, exp.Expr) and body.sql("sqlite").lower() == inner_sql:
-                resolved.update(out_names)
-        return resolved
+        target_select = ast_root
+    elif isinstance(ast_root, exp.SetOperation):
+        is_set_operation = True
+        branch: exp.Expr | None = ast_root.this
+        while isinstance(branch, exp.SetOperation):
+            branch = branch.this
+        if isinstance(branch, exp.Select):
+            target_select = branch
 
-    return set()
+    if target_select is None:
+        return set()
+
+    projections, has_star = _extract_outer_projections(target_select)
+
+    # 1. Positional ordinal (1..M)
+    if (
+        isinstance(inner, exp.Literal)
+        and inner.is_number
+        and not inner.is_string
+        and _POSITIVE_INT_LITERAL_RE.match(str(inner.this))
+    ):
+        pos = int(str(inner.this))
+        if 1 <= pos <= len(projections):
+            out_name = projections[pos - 1].output_name
+            return {out_name} if out_name is not None else set()
+        return set()
+
+    # Determine sole outer FROM source alias (only when there are no joins/other sources)
+    sources = [] if is_set_operation else _iter_direct_from_join_sources(target_select)
+    sole_source_alias: str | None = None
+    if len(sources) == 1:
+        alias = _source_alias_name(sources[0])
+        if alias:
+            sole_source_alias = alias
+
+    # 2. Column / output alias reference
+    if isinstance(inner, exp.Column) and inner.name:
+        col_name = inner.name.lower()
+        qualifier = inner.table.lower() if inner.table else ""
+
+        if not qualifier:
+            # Unqualified column/alias resolves to matching outer projection output name
+            matched: set[str] = {
+                proj.output_name
+                for proj in projections
+                if proj.output_name is not None and proj.output_name == col_name
+            }
+            if matched:
+                return matched
+            if has_star and sole_source_alias is not None:
+                return {col_name}
+            return set()
+
+        # Qualified column t.col: verify source qualifier against outer projection
+        if is_set_operation:
+            return set()
+        resolved_qual: set[str] = set()
+        for proj in projections:
+            if not proj.is_direct_column or proj.proj_col != col_name:
+                continue
+            if proj.proj_table is not None:
+                if qualifier == proj.proj_table and proj.output_name is not None:
+                    resolved_qual.add(proj.output_name)
+            elif (
+                sole_source_alias is not None
+                and qualifier == sole_source_alias
+                and proj.output_name is not None
+            ):
+                resolved_qual.add(proj.output_name)
+        if not resolved_qual and has_star and sole_source_alias == qualifier:
+            resolved_qual.add(col_name)
+        return resolved_qual
+
+    # 3. Exact normalized AST expression matching a projected alias
+    inner_sql = inner.sql("sqlite").lower()
+    return {
+        proj.output_name
+        for proj in projections
+        if proj.body_sql == inner_sql and proj.output_name is not None
+    }
 
 
 class SqlHasOrderAndLimitChecker:
@@ -1533,6 +1650,10 @@ class SqlHasOrderAndLimitChecker:
             if not ordered_exprs:
                 issues.append("missing ORDER BY clause")
             else:
+                resolved_order_keys: list[set[str]] = [
+                    _resolve_order_expr_output_names(ord_expr, ast_root)
+                    for ord_expr in ordered_exprs
+                ]
                 if len(ordered_exprs) < validated.min_order_keys:
                     issues.append(
                         f"ORDER BY has {len(ordered_exprs)} key(s), "
@@ -1547,10 +1668,7 @@ class SqlHasOrderAndLimitChecker:
                         )
                     else:
                         for idx, expected_key in enumerate(validated.order_keys):
-                            resolved_names = _resolve_order_expr_output_names(
-                                ordered_exprs[idx], ast_root
-                            )
-                            if expected_key not in resolved_names:
+                            if expected_key not in resolved_order_keys[idx]:
                                 issues.append(
                                     f"ORDER BY key #{idx + 1} is "
                                     f"{ordered_exprs[idx].this.sql('sqlite')!r}, "
@@ -1581,8 +1699,10 @@ class SqlHasOrderAndLimitChecker:
                     tie_col = validated.require_tie_breaker_column
                     matching_tie_keys = [
                         ord_expr
-                        for ord_expr in ordered_exprs[1:]
-                        if any(col.name.lower() == tie_col for col in ord_expr.find_all(exp.Column))
+                        for ord_expr, key_names in zip(
+                            ordered_exprs[1:], resolved_order_keys[1:], strict=True
+                        )
+                        if tie_col in key_names
                     ]
                     if not matching_tie_keys:
                         issues.append(
@@ -2302,7 +2422,12 @@ class SqlResultRowCountChecker:
                 message=f"No successful {validated.tool_name!r} envelope found in trace.",
             )
         prefix = format_sql_call_context(last_ok, total_calls, tool_name=validated.tool_name)
-        if not last_ok.is_ok or last_ok.response_envelope is None:
+        if (
+            not last_ok.is_ok
+            or last_ok.sql is None
+            or not last_ok.sql.strip()
+            or last_ok.response_envelope is None
+        ):
             reason = describe_unsuccessful_sql_call(last_ok, tool_name=validated.tool_name)
             return CheckResult(
                 card_id="",
@@ -2465,7 +2590,12 @@ class SqlResultColumnRelationChecker:
                 message=f"No successful {validated.tool_name!r} envelope found in trace.",
             )
         prefix = format_sql_call_context(last_ok, total_calls, tool_name=validated.tool_name)
-        if not last_ok.is_ok or last_ok.response_envelope is None:
+        if (
+            not last_ok.is_ok
+            or last_ok.sql is None
+            or not last_ok.sql.strip()
+            or last_ok.response_envelope is None
+        ):
             reason = describe_unsuccessful_sql_call(last_ok, tool_name=validated.tool_name)
             return CheckResult(
                 card_id="",
