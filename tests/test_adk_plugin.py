@@ -497,3 +497,48 @@ def test_n1_guidevault_package_imports_without_google_adk() -> None:
         text=True,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+async def test_m6_adk_plugin_premarked_prompt_preserves_legacy_v01x_behavior_and_shared_buffer(
+    tmp_path: Path,
+) -> None:
+    from guidevault.runtime import BoundedTraceBuffer
+
+    vault, _ = _setup_approved_vault(tmp_path)
+    plugin = GuidevaultAdkPlugin(vault_root=vault)
+
+    # Shared bounded trace buffer from guidevault.runtime
+    assert isinstance(getattr(plugin, "_buffer", None), BoundedTraceBuffer)
+
+    # Legacy v0.1.x marker-present behavior on a fresh invocation:
+    # skips duplicate instruction appending while continuing to record matching references.
+    premarked_instruction = (
+        f"Base instruction.\n\n{GUIDANCE_BLOCK_START}\n- preexisting\n{GUIDANCE_BLOCK_END}"
+    )
+    llm_request = LlmRequest(
+        model="offline-fake-model",
+        contents=[
+            types.Content(
+                role="user",
+                parts=[types.Part.from_text(text="How should we compute net revenue?")],
+            )
+        ],
+        config=types.GenerateContentConfig(system_instruction=premarked_instruction),
+    )
+
+    class _DummyCallbackCtx:
+        invocation_id = "inv_adk_premarked_fresh"
+        agent_name = "analytics_agent"
+        user_content = None
+
+    ret = await plugin.before_model_callback(
+        callback_context=cast(Any, _DummyCallbackCtx()),
+        llm_request=llm_request,
+    )
+    assert ret is None
+    assert llm_request.config is not None
+    sys_inst_raw: Any = getattr(llm_request.config, "system_instruction", None)
+    assert str(sys_inst_raw) == premarked_instruction
+    assert [ref.card_id for ref in plugin.get_injected_cards("inv_adk_premarked_fresh")] == [
+        "card_net_revenue"
+    ]

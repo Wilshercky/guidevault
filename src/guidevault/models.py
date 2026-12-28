@@ -1039,7 +1039,7 @@ class EvalReport(BaseModel):
     schema_version: Literal["1.0"] = "1.0"
     run_id: str
     card_ids: tuple[str, ...]
-    driver: Literal["traces", "app"]
+    driver: Literal["traces", "app", "target"]
     exit_code: EvalExitCode
     passed: int
     failed: int

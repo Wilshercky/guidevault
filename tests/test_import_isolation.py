@@ -348,3 +348,41 @@ def test_text2sql_pack_fails_closed_without_sqlglot_and_never_eagerly_imports_ad
         text=True,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_n5_dynamic_import_ifexp_ternary_branch_union(tmp_path: Path) -> None:
+    # 1. Forbidden ternary arm in then-branch -> rejected
+    _make_core_file(
+        tmp_path,
+        "bad_ifexp_then.py",
+        "import importlib\ndef f(use_sdk: bool) -> object:\n"
+        '    return importlib.import_module("mcp" if use_sdk else "math")\n',
+    )
+    # 2. Forbidden ternary arm in else-branch -> rejected
+    _make_core_file(
+        tmp_path,
+        "bad_ifexp_else.py",
+        "import importlib\ndef f(use_sdk: bool) -> object:\n"
+        '    return importlib.import_module("math" if use_sdk else "google.adk")\n',
+    )
+    # 3. Assigned ternary expression feeding import_module -> rejected
+    _make_core_file(
+        tmp_path,
+        "bad_ifexp_assign.py",
+        "import importlib\ndef f(use_sdk: bool) -> object:\n"
+        '    mod_name = "tiergate" if use_sdk else "json"\n'
+        "    return importlib.import_module(mod_name)\n",
+    )
+    # 4. Safe two-arm control -> accepted
+    _make_core_file(
+        tmp_path,
+        "safe_ifexp.py",
+        "import importlib\ndef f(use_json: bool) -> object:\n"
+        '    return importlib.import_module("json" if use_json else "math")\n',
+    )
+
+    violations = check_source_tree(tmp_path)
+    assert any("bad_ifexp_then.py" in v and "mcp" in v for v in violations), violations
+    assert any("bad_ifexp_else.py" in v and "google.adk" in v for v in violations), violations
+    assert any("bad_ifexp_assign.py" in v and "tiergate" in v for v in violations), violations
+    assert not any("safe_ifexp.py" in v for v in violations), violations

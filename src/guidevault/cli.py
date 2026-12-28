@@ -267,6 +267,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
             card_ids=card_ids,
             traces_path=args.traces,
             app_spec=args.app,
+            target_spec=args.target,
             pack_options=pack_options,
             output_path=args.output,
             run_id=args.run_id,
@@ -548,7 +549,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     eval_parser = subparsers.add_parser(
         "eval",
-        help="Evaluate compiled evalsets/ via --traces JSONL replay or --app core ADK Runner.",
+        help="Evaluate compiled evalsets/ via --traces, --app, or --target.",
     )
     eval_parser.add_argument(
         "--vault",
@@ -576,6 +577,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--app",
         default=None,
         help="ADK App target '<pkg.mod:app>' evaluated via core ADK Runner.",
+    )
+    eval_parser.add_argument(
+        "--target",
+        default=None,
+        help="Python callable target '<pkg.mod:fn>' evaluated with a core GuidanceRuntime.",
     )
     eval_parser.add_argument(
         "--pack-option",

@@ -1,9 +1,14 @@
-"""Shared CheckEvaluator with --traces JSONL replay and lazy core ADK Runner --app driver."""
+"""Shared CheckEvaluator with --traces JSONL, --target callable, and lazy ADK --app drivers."""
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
+import copy
+import importlib
+import inspect
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
@@ -21,12 +26,14 @@ from guidevault.errors import (
     EvalRuntimeError,
     GuidevaultError,
     PathFenceViolationError,
+    TamperOrUnapprovedError,
 )
 from guidevault.models import (
     CaseRunRecord,
     CheckResult,
     ChecksSpec,
     CheckVerdict,
+    CompiledEvalCaseSpec,
     EvalExitCode,
     EvalReport,
     InvocationTrace,
@@ -34,7 +41,9 @@ from guidevault.models import (
 )
 from guidevault.registry import DomainPackRegistry
 from guidevault.review_note import validate_review_note_relpath_on_disk
-from guidevault.vault import ensure_within_vault
+from guidevault.runtime import GuidanceRuntime
+from guidevault.trace import sanitize_trace_text
+from guidevault.vault import ensure_within_vault, load_verified_active_cards
 
 
 def _split_physical_jsonl(raw_text: str) -> list[str]:
@@ -170,6 +179,180 @@ def run_adk_app_eval(
     return _adapter_run_adk_app_eval(app_spec, checks_list)
 
 
+def _load_target_callable(target_spec: str) -> Callable[..., Any]:
+    """Resolve '<pkg.mod:attr>' to a Python callable or fail closed with EvalRuntimeError."""
+    if ":" not in target_spec:
+        raise EvalRuntimeError(
+            f"Invalid --target specifier {target_spec!r}: expected '<module.path>:<callable>'."
+        )
+    mod_name, attr_path = target_spec.split(":", maxsplit=1)
+    mod_name = mod_name.strip()
+    attr_path = attr_path.strip()
+    if not mod_name or not attr_path:
+        raise EvalRuntimeError(
+            f"Invalid --target specifier {target_spec!r}: module and attribute must be non-empty."
+        )
+
+    try:
+        obj: Any = importlib.import_module(mod_name)
+        for part in attr_path.split("."):
+            if not part:
+                raise EvalRuntimeError(
+                    f"Invalid --target specifier {target_spec!r}: empty attribute segment."
+                )
+            obj = getattr(obj, part)
+    except (GuidevaultError, asyncio.CancelledError, KeyboardInterrupt):
+        raise
+    except Exception as exc:
+        raise EvalRuntimeError(f"Unable to load target callable {target_spec!r}: {exc}") from exc
+
+    if not callable(obj):
+        raise EvalRuntimeError(
+            f"--target {target_spec!r} resolved to non-callable object of type "
+            f"{type(obj).__name__!r}."
+        )
+    return cast(Callable[..., Any], obj)
+
+
+async def _invoke_target_async(
+    target_fn: Callable[..., Any],
+    case_copy: CompiledEvalCaseSpec,
+    runtime: GuidanceRuntime,
+) -> Any:
+    """Invoke target callable and await result uniformly, rejecting foreign-loop futures."""
+    raw: Any = target_fn(case_copy, runtime)
+    if isinstance(raw, asyncio.Future):
+        fut = cast(asyncio.Future[Any], raw)
+        if fut.get_loop() is not asyncio.get_running_loop():
+            raise RuntimeError("Target returned a future from another event loop")
+        return await fut
+    if inspect.isawaitable(raw):
+        return await raw
+    return raw
+
+
+def _validate_target_case_result(
+    *,
+    case: CompiledEvalCaseSpec,
+    raw_result: Any,
+) -> CaseRunRecord:
+    """Validate target return value and project canonical deep-copied case.params."""
+    record: CaseRunRecord
+    if isinstance(raw_result, CaseRunRecord):
+        record = raw_result
+    elif isinstance(raw_result, Mapping):
+        try:
+            record = CaseRunRecord.model_validate(dict(cast(Mapping[Any, Any], raw_result)))
+        except ValidationError as exc:
+            raise ValueError(f"Target returned invalid CaseRunRecord mapping: {exc}") from exc
+    else:
+        raise TypeError(
+            f"Target returned unsupported type {type(raw_result).__name__!r}; "
+            "expected CaseRunRecord or Mapping."
+        )
+
+    if record.eval_id != case.eval_id:
+        raise ValueError(
+            f"Target returned mismatched eval_id {record.eval_id!r}, expected {case.eval_id!r}."
+        )
+
+    if record.params:
+        _validate_replay_params_match(
+            eval_id=case.eval_id,
+            expected=case.params,
+            observed=record.params,
+        )
+
+    return record.model_copy(deep=True, update={"params": copy.deepcopy(case.params)})
+
+
+def _execute_coro_sync_or_worker(
+    coro: Coroutine[Any, Any, Any],
+    pool: concurrent.futures.ThreadPoolExecutor | None,
+) -> Any:
+    if pool is None:
+        return asyncio.run(coro)
+    return pool.submit(asyncio.run, coro).result()
+
+
+def run_target_eval(
+    vault_root: Path | str,
+    target_spec: str,
+    checks_list: Sequence[ChecksSpec],
+    *,
+    runtime: GuidanceRuntime | None = None,
+) -> tuple[dict[str, CaseRunRecord], tuple[CheckResult, ...]]:
+    """Run all compiled cases against <pkg.mod:fn> with fail-closed pre-import SHA-256 gating."""
+    root_resolved = Path(vault_root).resolve()
+    if not root_resolved.is_dir():
+        raise EvalRuntimeError(f"Vault root directory does not exist: {root_resolved}")
+
+    if runtime is not None and runtime.vault_root.resolve() != root_resolved:
+        raise EvalRuntimeError(
+            "Provided runtime.vault_root does not match target vault_root "
+            f"({runtime.vault_root.resolve()} != {root_resolved})."
+        )
+
+    # Mandatory fail-closed SHA-256 verification BEFORE importing or calling target_spec.
+    load_verified_active_cards(root_resolved)
+
+    target_fn = _load_target_callable(target_spec)
+    active_runtime = runtime if runtime is not None else GuidanceRuntime(vault_root=root_resolved)
+
+    records: dict[str, CaseRunRecord] = {}
+    error_results: list[CheckResult] = []
+
+    has_running_loop = False
+    try:
+        asyncio.get_running_loop()
+        has_running_loop = True
+    except RuntimeError:
+        has_running_loop = False
+
+    pool: concurrent.futures.ThreadPoolExecutor | None = (
+        concurrent.futures.ThreadPoolExecutor(max_workers=1) if has_running_loop else None
+    )
+    try:
+        for checks in checks_list:
+            for case in checks.cases:
+                case_copy = case.model_copy(
+                    deep=True,
+                    update={"params": copy.deepcopy(case.params)},
+                )
+                try:
+                    raw_result = _execute_coro_sync_or_worker(
+                        _invoke_target_async(target_fn, case_copy, active_runtime),
+                        pool,
+                    )
+                    canonical_record = _validate_target_case_result(
+                        case=case,
+                        raw_result=raw_result,
+                    )
+                except (TamperOrUnapprovedError, asyncio.CancelledError, KeyboardInterrupt):
+                    raise
+                except Exception as exc:
+                    error_results.append(
+                        CheckResult(
+                            card_id=checks.card_id,
+                            eval_id=case.eval_id,
+                            check_id="target_execution",
+                            kind="core.target_execution",
+                            verdict=CheckVerdict.ERROR,
+                            message=sanitize_trace_text(
+                                f"Target execution failed for {case.eval_id!r}: {exc}",
+                                extra_denylist=active_runtime.extra_denylist,
+                            ),
+                        )
+                    )
+                    continue
+                records[case.eval_id] = canonical_record
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
+
+    return records, tuple(error_results)
+
+
 class CheckEvaluator:
     """Shared deterministic evaluator for Property Invariants and Dynamic Oracles."""
 
@@ -298,7 +481,7 @@ class CheckEvaluator:
                     expected=case.params,
                     observed=record.params,
                 )
-            canonical_record = record.model_copy(update={"params": dict(case.params)})
+            canonical_record = record.model_copy(update={"params": copy.deepcopy(case.params)})
             all_results.extend(
                 self.evaluate_case(checks, canonical_record, pack_options=pack_options)
             )
@@ -451,25 +634,32 @@ def evaluate_vault_checks(
     card_ids: Sequence[str] | None = None,
     traces_path: Path | str | None = None,
     app_spec: str | None = None,
+    target_spec: str | None = None,
     pack_options: Mapping[str, Any] | None = None,
     registry: DomainPackRegistry | None = None,
     output_path: Path | str | None = None,
     run_id: str | None = None,
 ) -> EvalReport:
-    """Evaluate compiled evalsets/ checks via --traces replay or --app core ADK Runner."""
-    if (traces_path is None) == (app_spec is None):
-        raise EvalRuntimeError("Specify exactly one driver: either --traces or --app.")
+    """Evaluate compiled evalsets/ checks via --traces, --app, or --target."""
+    selected_drivers = sum(d is not None for d in (traces_path, app_spec, target_spec))
+    if selected_drivers != 1:
+        raise EvalRuntimeError("Specify exactly one driver: --traces, --app, or --target.")
 
     root_resolved = Path(vault_root).resolve()
     if not root_resolved.is_dir():
         raise EvalRuntimeError(f"Vault root directory does not exist: {root_resolved}")
 
-    # Validate output path fence upfront before running any cases
+    # Step 1: Validate output path fence upfront before running any verification or cases
     resolved_report_path = _resolve_fenced_output_path(
         root_resolved,
         output_path=output_path,
         run_id=run_id,
     )
+
+    # Step 2 (--target): Mandatory SHA-256 verification BEFORE freshness checks,
+    # Domain Pack loading, or user target import.
+    if target_spec is not None:
+        load_verified_active_cards(root_resolved)
 
     target_ids = tuple(card_ids) if card_ids else list_compiled_card_ids(root_resolved)
     if not target_ids:
@@ -484,20 +674,47 @@ def evaluate_vault_checks(
         evaluator.prevalidate_checks(checks)
         checks_list.append(checks)
 
-    driver: Literal["traces", "app"]
+    driver: Literal["traces", "app", "target"]
+    all_results: list[CheckResult] = []
     if traces_path is not None:
         driver = "traces"
         records_by_eval_id = load_trace_records_jsonl(traces_path)
-    else:
+        for checks in checks_list:
+            all_results.extend(
+                evaluator.evaluate_cases(checks, records_by_eval_id, pack_options=pack_options)
+            )
+    elif app_spec is not None:
         driver = "app"
-        assert app_spec is not None  # noqa: S101
         records_by_eval_id = run_adk_app_eval(app_spec, checks_list)
-
-    all_results: list[CheckResult] = []
-    for checks in checks_list:
-        all_results.extend(
-            evaluator.evaluate_cases(checks, records_by_eval_id, pack_options=pack_options)
+        for checks in checks_list:
+            all_results.extend(
+                evaluator.evaluate_cases(checks, records_by_eval_id, pack_options=pack_options)
+            )
+    else:
+        driver = "target"
+        assert target_spec is not None  # noqa: S101
+        records_by_eval_id, target_error_results = run_target_eval(
+            root_resolved,
+            target_spec,
+            checks_list,
         )
+        errors_by_key: dict[tuple[str, str], list[CheckResult]] = {}
+        for err_res in target_error_results:
+            errors_by_key.setdefault((err_res.card_id, err_res.eval_id), []).append(err_res)
+        for checks in checks_list:
+            for case in checks.cases:
+                key = (checks.card_id, case.eval_id)
+                if key in errors_by_key:
+                    all_results.extend(errors_by_key[key])
+                    continue
+                record = records_by_eval_id.get(case.eval_id)
+                if record is None:
+                    raise EvalRuntimeError(
+                        f"Missing execution record for compiled eval_id {case.eval_id!r}."
+                    )
+                all_results.extend(
+                    evaluator.evaluate_case(checks, record, pack_options=pack_options)
+                )
 
     ordered_results = tuple(sorted(all_results, key=lambda r: (r.card_id, r.eval_id, r.check_id)))
     passed = sum(1 for r in ordered_results if r.verdict is CheckVerdict.PASS)
@@ -538,4 +755,5 @@ __all__ = [
     "load_trace_records_jsonl",
     "parse_pack_options",
     "run_adk_app_eval",
+    "run_target_eval",
 ]

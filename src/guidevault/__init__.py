@@ -42,6 +42,7 @@ from guidevault.evaluator import (
     load_trace_records_jsonl,
     parse_pack_options,
     run_adk_app_eval,
+    run_target_eval,
 )
 from guidevault.invariants import (
     CORE_INVARIANT_CHECKERS,
@@ -107,6 +108,12 @@ from guidevault.review_note import (
     validate_minimum_checks,
     validate_promotion_readiness,
 )
+from guidevault.runtime import (
+    DEFAULT_MAX_EVENTS_PER_INVOCATION,
+    DEFAULT_MAX_INVOCATIONS,
+    GuidanceRuntime,
+    InvocationRecorder,
+)
 from guidevault.trace import (
     STATIC_TRACE_CSP,
     TRACES_JSONL_REL_PATH,
@@ -157,6 +164,8 @@ __all__ = [
     "AUTO_GUIDANCE_INVARIANT_ID",
     "CORE_INVARIANT_CHECKERS",
     "DEFAULT_CHAR_BUDGET",
+    "DEFAULT_MAX_EVENTS_PER_INVOCATION",
+    "DEFAULT_MAX_INVOCATIONS",
     "DEFAULT_TOP_K",
     "GUIDANCE_BLOCK_END",
     "GUIDANCE_BLOCK_START",
@@ -187,12 +196,14 @@ __all__ = [
     "GuidanceCardFrontmatter",
     "GuidanceCardStatus",
     "GuidancePriority",
+    "GuidanceRuntime",
     "GuidevaultAdkPlugin",
     "GuidevaultError",
     "IncidentRetro",
     "IncidentRetroFrontmatter",
     "InjectedCardRef",
     "InvariantChecker",
+    "InvocationRecorder",
     "InvocationTrace",
     "LintReport",
     "LintSeverity",
@@ -262,6 +273,7 @@ __all__ = [
     "retrieve_guidance",
     "review_invocation_trace",
     "run_adk_app_eval",
+    "run_target_eval",
     "sanitize_invocation_trace",
     "sanitize_trace_text",
     "sanitize_trace_value",

@@ -1,0 +1,1255 @@
+"""M6 Red-Green TDD tests for GuidanceRuntime, InvocationRecorder, and eval --target."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+import sys
+import threading
+import types as pytypes
+from collections.abc import Generator, Mapping
+from importlib.metadata import EntryPoint
+from pathlib import Path
+from typing import Any
+
+import pytest
+from pydantic import BaseModel, ConfigDict
+
+import guidevault
+from guidevault.cli import main as cli_main
+from guidevault.errors import (
+    EvalRuntimeError,
+    PathFenceViolationError,
+    StaleEvalSpecError,
+    TamperOrUnapprovedError,
+    TraceNotFoundError,
+)
+from guidevault.evaluator import evaluate_vault_checks, run_target_eval
+from guidevault.models import (
+    ApprovalAction,
+    CaseRunRecord,
+    CheckResult,
+    CheckVerdict,
+    CompiledEvalCaseSpec,
+    EvalExitCode,
+    SweepProfile,
+    SweepSlice,
+)
+from guidevault.promote import promote_review_note
+from guidevault.registry import DomainPack, DomainPackRegistry
+from guidevault.retriever import GUIDANCE_BLOCK_END, GUIDANCE_BLOCK_START
+from guidevault.runtime import (
+    DEFAULT_MAX_EVENTS_PER_INVOCATION,
+    DEFAULT_MAX_INVOCATIONS,
+    GuidanceRuntime,
+    InvocationRecorder,
+)
+from guidevault.trace import load_invocation_trace
+from guidevault.vault import (
+    APPROVALS_REL_PATH,
+    append_approval,
+    init_vault,
+    load_guidance_cards,
+)
+
+
+class _ParamOracleSpec(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    region_template: str
+
+
+class _ParameterizedOracle:
+    """Dynamic Oracle requiring canonical case.params['region'] to pass."""
+
+    @property
+    def kind(self) -> str:
+        return "m6pack.region_oracle"
+
+    def validate_spec(self, spec: Mapping[str, Any]) -> _ParamOracleSpec:
+        return _ParamOracleSpec.model_validate(spec)
+
+    def evaluate(
+        self,
+        record: CaseRunRecord,
+        spec: Mapping[str, Any],
+        *,
+        comparison: str = "exact_ordered",
+        tolerance: float = 1e-6,
+        pack_options: Mapping[str, Any] | None = None,
+    ) -> CheckResult:
+        del comparison, tolerance, pack_options
+        self.validate_spec(spec)
+        region = record.params.get("region")
+        ok = (
+            isinstance(region, str)
+            and bool(region)
+            and record.final_response is not None
+            and f"region={region}" in record.final_response
+        )
+        return CheckResult(
+            card_id="",
+            eval_id=record.eval_id,
+            check_id="dynamic_oracle",
+            kind=self.kind,
+            verdict=CheckVerdict.PASS if ok else CheckVerdict.FAIL,
+            message=f"observed region param={region!r}",
+            details={"region": region},
+        )
+
+
+def _setup_two_card_vault(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Create a vault with two approved active Guidance Cards (net_revenue + unrelated)."""
+    vault = init_vault(tmp_path / "vault")
+    card_a = vault / "guidance" / "net_revenue.md"
+    card_a.write_text(
+        "---\n"
+        "id: card_net_revenue\n"
+        "title: Exclude refunds from net revenue\n"
+        "domain: commerce\n"
+        "tags:\n"
+        "  - revenue\n"
+        "  - refunds\n"
+        "status: active\n"
+        "priority: policy\n"
+        "---\n"
+        "Always exclude refunded orders when computing net revenue.\n",
+        encoding="utf-8",
+    )
+    card_b = vault / "guidance" / "unrelated_tax.md"
+    card_b.write_text(
+        "---\n"
+        "id: card_unrelated_tax\n"
+        "title: Separate VAT display\n"
+        "domain: accounting\n"
+        "tags:\n"
+        "  - vat\n"
+        "  - invoices\n"
+        "status: active\n"
+        "priority: runbook\n"
+        "---\n"
+        "Always show VAT as a separate line item on invoices.\n",
+        encoding="utf-8",
+    )
+    for card in load_guidance_cards(vault):
+        append_approval(
+            vault,
+            card_id=card.id,
+            spec_hash=card.spec_hash,
+            approved_by="sme_alice",
+            action=ApprovalAction.APPROVE,
+            note="approved",
+        )
+    return vault, card_a, card_b
+
+
+def _setup_promoted_target_vault(
+    tmp_path: Path,
+    *,
+    with_oracle: bool = False,
+    add_unrelated_active: bool = False,
+) -> tuple[Path, str, DomainPackRegistry]:
+    vault = init_vault(tmp_path / "vault")
+    sweeps_dir = vault / "world" / "sweeps"
+    sweeps_dir.mkdir(parents=True, exist_ok=True)
+    (sweeps_dir / "regions.yaml").write_text(
+        "name: regions\n"
+        "slices:\n"
+        "  - slice_id: emea\n"
+        "    params:\n"
+        "      region: EMEA\n"
+        "  - slice_id: apac\n"
+        "    params:\n"
+        "      region: APAC\n",
+        encoding="utf-8",
+    )
+
+    sec4 = (
+        '```yaml oracle\nkind: m6pack.region_oracle\nspec:\n  region_template: "{{region}}"\n```\n'
+        if with_oracle
+        else "<!-- Optional -->\n"
+    )
+    domain = "m6pack" if with_oracle else "commerce"
+
+    note_path = vault / "inbox" / "rev_m6.md"
+    note_path.write_text(
+        "---\n"
+        "note_type: review_note\n"
+        "trace_id: inv_m6_seed\n"
+        "target_card_id: card_m6_rev\n"
+        "title: Exclude refunds from net revenue\n"
+        f"domain: {domain}\n"
+        "tags:\n"
+        "  - revenue\n"
+        "  - net\n"
+        "status: draft\n"
+        'prompt_template: "Compute net revenue for {{region}}."\n'
+        "sweep_profile: regions\n"
+        "---\n\n"
+        "## 1. What went wrong\n"
+        "Refunds were included in net revenue.\n\n"
+        "## 2. General rule\n"
+        "Always exclude refunded orders when computing net revenue.\n\n"
+        "## 3. Must-always-be-true checks (Property Invariants)\n"
+        "```yaml invariants\n"
+        "- id: inv_resp_inc\n"
+        "  label: Response mentions net revenue\n"
+        "  kind: core.response_includes_pattern\n"
+        "  params:\n"
+        '    pattern: "net revenue"\n'
+        "- id: inv_state_clean\n"
+        "  label: Session state unmutated\n"
+        "  kind: core.session_state_unmutated\n"
+        "  params: {}\n"
+        "```\n\n"
+        "## 4. Optional reference formula (Dynamic Oracle)\n"
+        f"{sec4}\n"
+        "## 5. Human sign-off\n"
+        "- Reviewer: `@alice`\n"
+        "- [x] Approved\n",
+        encoding="utf-8",
+    )
+
+    reg = DomainPackRegistry(discover=False)
+    if with_oracle:
+        reg.register(
+            DomainPack(
+                name="m6pack",
+                domain="m6pack",
+                invariant_checkers={},
+                oracle_runners={"m6pack.region_oracle": _ParameterizedOracle()},
+                sweep_profiles={
+                    "regions": SweepProfile(
+                        name="regions",
+                        slices=(
+                            SweepSlice(slice_id="emea", params={"region": "EMEA"}),
+                            SweepSlice(slice_id="apac", params={"region": "APAC"}),
+                        ),
+                    )
+                },
+            )
+        )
+
+    res = promote_review_note(vault, note_path, approved_by="alice", registry=reg)
+
+    if add_unrelated_active:
+        unrelated = vault / "guidance" / "unrelated_card.md"
+        unrelated.write_text(
+            "---\n"
+            "id: card_unrelated\n"
+            "title: Unrelated rule\n"
+            "domain: billing\n"
+            "tags: [billing]\n"
+            "status: active\n"
+            "priority: runbook\n"
+            "---\n"
+            "Always round invoice totals to two decimals.\n",
+            encoding="utf-8",
+        )
+        uc = next(c for c in load_guidance_cards(vault) if c.id == "card_unrelated")
+        append_approval(
+            vault,
+            card_id=uc.id,
+            spec_hash=uc.spec_hash,
+            approved_by="alice",
+            action=ApprovalAction.APPROVE,
+            note="approved",
+        )
+
+    return vault, res.card_spec_hash, reg
+
+
+def _register_ephemeral_module(
+    monkeypatch: pytest.MonkeyPatch,
+    mod_name: str,
+    attrs: Mapping[str, Any],
+) -> None:
+    mod = pytypes.ModuleType(mod_name)
+    for k, v in attrs.items():
+        setattr(mod, k, v)
+    monkeypatch.setitem(sys.modules, mod_name, mod)
+
+
+# ---------------------------------------------------------------------------
+# 1. Core Exports & Zero-ADK Isolation
+# ---------------------------------------------------------------------------
+
+
+def test_top_level_exports_include_runtime_and_target_without_eager_adk() -> None:
+    assert guidevault.GuidanceRuntime is GuidanceRuntime
+    assert guidevault.InvocationRecorder is InvocationRecorder
+    assert guidevault.DEFAULT_MAX_INVOCATIONS == DEFAULT_MAX_INVOCATIONS == 1000
+    assert guidevault.DEFAULT_MAX_EVENTS_PER_INVOCATION == DEFAULT_MAX_EVENTS_PER_INVOCATION == 500
+    assert guidevault.run_target_eval is run_target_eval
+
+    code = (
+        "import sys, guidevault\n"
+        "assert 'google.adk' not in sys.modules\n"
+        "assert 'mcp' not in sys.modules\n"
+        "assert guidevault.GuidanceRuntime is not None\n"
+        "assert guidevault.InvocationRecorder is not None\n"
+        "assert guidevault.run_target_eval is not None\n"
+        "assert guidevault.DEFAULT_MAX_INVOCATIONS == 1000\n"
+        "assert guidevault.DEFAULT_MAX_EVENTS_PER_INVOCATION == 500\n"
+    )
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# 2. GuidanceRuntime Validation, Per-Call SHA-256 Gate, and R3-1 Premarked Prompt
+# ---------------------------------------------------------------------------
+
+
+def test_guidance_runtime_constructor_validation(tmp_path: Path) -> None:
+    vault = init_vault(tmp_path / "vault")
+    with pytest.raises(ValueError, match="top_k"):
+        GuidanceRuntime(vault, top_k=-1)
+    with pytest.raises(ValueError, match="char_budget"):
+        GuidanceRuntime(vault, char_budget=-1)
+    with pytest.raises(ValueError, match="max_invocations"):
+        GuidanceRuntime(vault, max_invocations=0)
+    with pytest.raises(ValueError, match="max_events_per_invocation"):
+        GuidanceRuntime(vault, max_events_per_invocation=0)
+
+
+def test_guidance_runtime_per_call_sha256_gate_on_tampered_and_corrupt_vault(
+    tmp_path: Path,
+) -> None:
+    vault, card_a, card_b = _setup_two_card_vault(tmp_path)
+    runtime = GuidanceRuntime(vault)
+
+    # Initial verified calls succeed
+    cards = runtime.verify_active_cards()
+    assert [c.id for c in cards] == ["card_net_revenue", "card_unrelated_tax"]
+    res = runtime.retrieve("Compute net revenue excluding refunds")
+    assert [m.card.id for m in res.matches] == ["card_net_revenue"]
+
+    # 1. Tamper unrelated active card -> verify, retrieve, AND premarked inject_system_prompt fail
+    original_b = card_b.read_text(encoding="utf-8")
+    card_b.write_text(original_b + "\nTampered unrelated.\n", encoding="utf-8")
+    for fn in (
+        lambda: runtime.verify_active_cards(),
+        lambda: runtime.retrieve("Compute net revenue"),
+        lambda: runtime.inject_system_prompt(
+            f"Base\n\n{GUIDANCE_BLOCK_START}\nold\n{GUIDANCE_BLOCK_END}",
+            "Compute net revenue",
+        ),
+    ):
+        with pytest.raises(TamperOrUnapprovedError) as exc_info:
+            fn()
+        assert exc_info.value.code == "TAMPER_OR_UNAPPROVED"
+    card_b.write_text(original_b, encoding="utf-8")
+
+    # 2. Tamper selected card -> fails closed immediately
+    original_a = card_a.read_text(encoding="utf-8")
+    card_a.write_text(original_a + "\nTampered selected.\n", encoding="utf-8")
+    with pytest.raises(TamperOrUnapprovedError):
+        runtime.inject_system_prompt("Base prompt", "Compute net revenue")
+    card_a.write_text(original_a, encoding="utf-8")
+
+    # 3. Corrupt approvals.jsonl -> fails closed immediately
+    (vault / APPROVALS_REL_PATH).write_text("{bad json\n", encoding="utf-8")
+    with pytest.raises(TamperOrUnapprovedError):
+        runtime.verify_active_cards()
+
+
+def test_guidance_runtime_premarked_prompt_r3_1_return_shapes_and_no_false_credit(
+    tmp_path: Path,
+) -> None:
+    vault, _, _ = _setup_two_card_vault(tmp_path)
+    runtime = GuidanceRuntime(vault)
+    premarked = (
+        f"Base system prompt.\n\n{GUIDANCE_BLOCK_START}\n- preexisting\n{GUIDANCE_BLOCK_END}"
+    )
+
+    # 1. GuidanceRuntime.inject_system_prompt returns (base_prompt, RetrievalResult)
+    with runtime.record("inv_premarked_rt", user_prompt="Compute net revenue") as rec1:
+        returned = runtime.inject_system_prompt(
+            premarked,
+            "Compute net revenue",
+            target="analytics_agent",
+            recorder=rec1,
+        )
+        assert isinstance(returned, tuple)
+        assert len(returned) == 2
+        prompt_out, result_out = returned
+        assert prompt_out == premarked
+        assert [m.card.id for m in result_out.matches] == ["card_net_revenue"]
+
+    case1 = rec1.to_case_record()
+    assert case1.injected_cards == ()
+    trace1 = rec1.to_invocation_trace()
+    assert trace1.matched_cards == ()
+    assert trace1.guidance_block == ""
+    assert trace1.user_prompt == "Compute net revenue"
+    assert trace1.agent_name == "analytics_agent"
+
+    # 2. InvocationRecorder.inject_system_prompt returns unchanged base_prompt str
+    with runtime.record("inv_premarked_rec") as rec2:
+        str_out = rec2.inject_system_prompt(
+            premarked,
+            "Compute net revenue",
+            target="analytics_agent",
+        )
+        assert isinstance(str_out, str)
+        assert str_out == premarked
+
+    case2 = rec2.to_case_record()
+    assert case2.injected_cards == ()
+    trace2 = rec2.to_invocation_trace()
+    assert trace2.matched_cards == ()
+    assert trace2.guidance_block == ""
+    assert trace2.user_prompt == "Compute net revenue"
+    assert trace2.agent_name == "analytics_agent"
+
+
+def test_guidance_runtime_fresh_injection_empty_base_and_zero_match(tmp_path: Path) -> None:
+    vault, _, _ = _setup_two_card_vault(tmp_path)
+    runtime = GuidanceRuntime(vault)
+
+    # Fresh injection on non-empty prompt
+    with runtime.record("inv_fresh") as rec:
+        prompt = rec.inject_system_prompt("You are helpful.", "Compute net revenue")
+        assert prompt.startswith("You are helpful.\n\n" + GUIDANCE_BLOCK_START)
+        assert GUIDANCE_BLOCK_END in prompt
+        # Second call on already-injected prompt is idempotent and does not duplicate block
+        prompt_again = rec.inject_system_prompt(prompt, "Compute net revenue")
+        assert prompt_again == prompt
+
+    case = rec.to_case_record()
+    assert [ref.card_id for ref in case.injected_cards] == ["card_net_revenue"]
+    trace = rec.to_invocation_trace()
+    assert trace.missing_card_ids == ("card_unrelated_tax",)
+    assert GUIDANCE_BLOCK_START in trace.guidance_block
+
+    # Empty base_prompt returns formatted block directly (no leading blank lines)
+    with runtime.record("inv_empty_base") as rec_empty:
+        prompt_empty = rec_empty.inject_system_prompt("", "Compute net revenue")
+        assert prompt_empty.startswith(GUIDANCE_BLOCK_START)
+        assert prompt_empty.endswith(GUIDANCE_BLOCK_END)
+
+    # Zero-match retrieval returns unchanged prompt and updates missing_card_ids
+    with runtime.record("inv_zero_match") as rec_zero:
+        prompt_zero = rec_zero.inject_system_prompt("Base.", "quantum astronomy xylophone")
+        assert prompt_zero == "Base."
+    trace_zero = rec_zero.to_invocation_trace()
+    assert trace_zero.matched_cards == ()
+    assert trace_zero.guidance_block == ""
+    assert trace_zero.missing_card_ids == ("card_net_revenue", "card_unrelated_tax")
+
+
+# ---------------------------------------------------------------------------
+# 3. InvocationRecorder Lifecycle, ID Fence, Duplicate ID, FIFO Eviction, Redaction
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "",
+        "   ",
+        " inv_leading",
+        "inv_trailing ",
+        "inv_newline\n",
+        "../escape",
+        "nested/slash",
+        "bad..dots",
+        "has space",
+    ],
+)
+def test_invocation_id_exact_raw_equality_fence(tmp_path: Path, bad_id: str) -> None:
+    vault = init_vault(tmp_path / "vault")
+    runtime = GuidanceRuntime(vault)
+    with pytest.raises(PathFenceViolationError) as exc_info:
+        runtime.record(bad_id)
+    assert exc_info.value.code == "PATH_FENCE_VIOLATION"
+
+
+def test_duplicate_id_rejected_and_post_exit_read_vs_write_and_fifo_eviction(
+    tmp_path: Path,
+) -> None:
+    vault, _, _ = _setup_two_card_vault(tmp_path)
+    runtime = GuidanceRuntime(vault, max_invocations=2, max_events_per_invocation=2)
+
+    with runtime.record("inv_1", eval_id="eval_explicit_1", params={"region": "EMEA"}) as rec1:
+        # Duplicate retained ID rejected with ValueError
+        with pytest.raises(ValueError, match="inv_1"):
+            runtime.record("inv_1")
+
+        rec1.record_tool_call("run_sql", {"sql": "SELECT 1"})
+        rec1.record_tool_result("run_sql", {"rows": [1]}, is_error=False)
+        rec1.record_final_response("Final answer 1")
+        rec1.record_session_state({})
+
+    # Post-exit writes MUST raise RuntimeError
+    with pytest.raises(RuntimeError):
+        rec1.inject_system_prompt("Base", "revenue")
+    with pytest.raises(RuntimeError):
+        runtime.inject_system_prompt("Base", "revenue", recorder=rec1)
+    with pytest.raises(RuntimeError):
+        rec1.record_tool_call("run_sql", {})
+    with pytest.raises(RuntimeError):
+        rec1.record_tool_result("run_sql", {})
+    with pytest.raises(RuntimeError):
+        rec1.record_tool_error("run_sql", "boom")
+    with pytest.raises(RuntimeError):
+        rec1.record_audit_event({"verdict": "allow"})
+    with pytest.raises(RuntimeError):
+        rec1.record_final_response("late")
+    with pytest.raises(RuntimeError):
+        rec1.record_session_state({})
+    with pytest.raises(RuntimeError), rec1:
+        pass
+
+    # Post-exit reads continue to succeed while retained
+    case1 = rec1.to_case_record()
+    assert case1.eval_id == "eval_explicit_1"
+    assert case1.params == {"region": "EMEA"}
+    assert case1.final_response == "Final answer 1"
+    assert case1.session_state_empty is True
+    assert not hasattr(case1, "events")
+    # Explicit eval_id override takes precedence
+    assert rec1.to_case_record(eval_id="override_id").eval_id == "override_id"
+    # Max events per invocation capped at 2 (tool_result + final_response kept)
+    assert len(runtime.get_trace_events("inv_1")) == 2
+    saved_path = rec1.save_trace()
+    assert saved_path.is_file()
+    assert load_invocation_trace(vault, "inv_1").invocation_id == "inv_1"
+
+    # FIFO eviction: inv_2 and inv_3 evict inv_1 (max_invocations=2)
+    with runtime.record("inv_2") as rec2:
+        rec2.record_final_response("Two")
+    with runtime.record("inv_3") as rec3:
+        rec3.record_final_response("Three")
+
+    assert runtime.list_invocation_ids() == ("inv_2", "inv_3")
+    for op in (
+        lambda: runtime.get_trace_events("inv_1"),
+        lambda: runtime.get_injected_cards("inv_1"),
+        lambda: runtime.get_case_run_record("inv_1"),
+        lambda: runtime.build_invocation_trace("inv_1"),
+        lambda: runtime.save_trace("inv_1"),
+        lambda: rec1.to_case_record(),
+        lambda: rec1.to_invocation_trace(),
+        lambda: rec1.save_trace(),
+    ):
+        with pytest.raises(TraceNotFoundError) as exc_info:
+            op()
+        assert exc_info.value.code == "TRACE_NOT_FOUND"
+
+    # Synchronous clear() empties all retained buffers
+    runtime.clear()
+    assert runtime.list_invocation_ids() == ()
+    with pytest.raises(TraceNotFoundError):
+        rec2.to_case_record()
+
+
+async def test_invocation_recorder_async_context_manager_and_exception_propagation(
+    tmp_path: Path,
+) -> None:
+    vault, _, _ = _setup_two_card_vault(tmp_path)
+    runtime = GuidanceRuntime(vault)
+
+    async def _run_failing_async_recorder() -> InvocationRecorder:
+        async with runtime.record("inv_async_1") as rec_inner:
+            rec_inner.record_tool_call("fetch", {"id": 1})
+            raise KeyError("sentinel")
+
+    with pytest.raises(KeyError, match="sentinel"):
+        await _run_failing_async_recorder()
+
+    # Exception was not swallowed; buffer retained recorded tool call
+    case = runtime.get_case_run_record("inv_async_1")
+    assert case.eval_id == "inv_async_1"
+    assert len(case.tool_calls) == 1
+
+    # Also verify direct async __aenter__/__aexit__ closes recorder on exception
+    rec_ctx = runtime.record("inv_async_2")
+    with pytest.raises(KeyError, match="sentinel2"):
+        async with rec_ctx:
+            raise KeyError("sentinel2")
+    with pytest.raises(RuntimeError):
+        rec_ctx.record_final_response("after error")
+
+
+def test_key_and_value_secret_redaction_with_collision_disambiguation_and_no_caller_mutation(
+    tmp_path: Path,
+) -> None:
+    class _AuditModel(BaseModel):
+        verdict: str
+        detail: str
+
+    vault = init_vault(tmp_path / "vault")
+    secret_tok = "sk" + "-" + ("Q" * 24)
+    runtime = GuidanceRuntime(vault, extra_denylist=("corp_blocked_term",))
+
+    caller_args: dict[str, Any] = {
+        "alice@example.com": f"value with {secret_tok}",
+        "bob@example.com": "value with corp_blocked_term",
+        "carol@example.com": "plain",
+        "api_key": "raw_key_val",
+        "nested": {"corp_blocked_term_field": "corp_blocked_term inside"},
+    }
+    caller_resp: dict[str, Any] = {
+        "user1@example.com": "ok",
+        "user2@example.com": "ok2",
+    }
+    caller_state: dict[str, Any] = {"alice@example.com": 1, "safe_key": 2}
+    caller_audit: dict[str, Any] = {
+        "verdict": "allow",
+        "alice@example.com": secret_tok,
+    }
+
+    with runtime.record("inv_redact") as rec:
+        rec.record_tool_call("tool_corp_blocked_term", caller_args)
+        rec.record_tool_result("tool_a", caller_resp, is_error=True)
+        rec.record_tool_error("tool_b", ValueError(f"failed with {secret_tok}"))
+        rec.record_audit_event(caller_audit)
+        rec.record_audit_event(_AuditModel(verdict="allow", detail=f"tok={secret_tok}"))
+        rec.record_audit_event(f"fallback audit {secret_tok}")
+        rec.record_session_state(caller_state)
+        rec.record_final_response(f"Done for alice@example.com with {secret_tok}")
+
+        # Mismatched invocation_id in audit event raises ValueError
+        with pytest.raises(ValueError, match="invocation_id"):
+            rec.record_audit_event({"invocation_id": "other_inv", "verdict": "allow"})
+
+    # Caller containers were NEVER mutated
+    assert "alice@example.com" in caller_args
+    assert caller_args["api_key"] == "raw_key_val"
+    assert "is_error" not in caller_resp
+    assert "invocation_id" not in caller_audit
+    assert caller_state == {"alice@example.com": 1, "safe_key": 2}
+
+    case = rec.to_case_record()
+    # Tool call key + value redaction + deterministic collision disambiguation
+    call_entry = case.tool_calls[0]
+    assert call_entry["name"] == "tool_[REDACTED]"
+    call_args = call_entry["args"]
+    assert set(call_args.keys()) == {
+        "[REDACTED]",
+        "[REDACTED]_2",
+        "[REDACTED]_3",
+        "api_key",
+        "nested",
+    }
+    assert call_args["[REDACTED]"] == "value with [REDACTED]"
+    assert call_args["[REDACTED]_2"] == "value with [REDACTED]"
+    assert call_args["[REDACTED]_3"] == "plain"
+    assert call_args["api_key"] == "[REDACTED]"
+    assert call_args["nested"] == {"[REDACTED]_field": "[REDACTED] inside"}
+
+    # Tool result preserves is_error without mutating caller dict and disambiguates keys
+    resp_entry = case.tool_responses[0]["response"]
+    assert resp_entry["is_error"] is True
+    assert "[REDACTED]" in resp_entry
+    assert "[REDACTED]_2" in resp_entry
+
+    # Tool error shape & redaction
+    err_entry = case.tool_responses[1]["response"]
+    assert err_entry["status"] == "error"
+    assert err_entry["error_type"] == "ValueError"
+    assert secret_tok not in err_entry["error"]
+    assert "[REDACTED]" in err_entry["error"]
+
+    # Audit events normalized (dict, Pydantic model, fallback) and stamped with invocation_id
+    assert len(case.audit_events) == 3
+    audit_ev = case.audit_events[0]
+    assert audit_ev["invocation_id"] == "inv_redact"
+    assert audit_ev["[REDACTED]"] == "[REDACTED]"
+    assert case.audit_events[1]["invocation_id"] == "inv_redact"
+    assert case.audit_events[1]["detail"] == "tok=[REDACTED]"
+    assert case.audit_events[2]["invocation_id"] == "inv_redact"
+    assert case.audit_events[2]["detail"] == "fallback audit [REDACTED]"
+
+    # Session state keys sanitized
+    assert case.session_state_empty is False
+    assert case.session_state_mutated is True
+    assert case.session_state_keys == ("[REDACTED]", "safe_key")
+
+    # Final response redacted
+    assert case.final_response == "Done for [REDACTED] with [REDACTED]"
+
+    # Full serialized dump contains zero raw secret / PII / denylist strings
+    dumped = json.dumps(rec.to_invocation_trace().model_dump(mode="json"))
+    assert secret_tok not in dumped
+    assert "alice@example.com" not in dumped
+    assert "bob@example.com" not in dumped
+    assert "corp_blocked_term" not in dumped
+    assert "raw_key_val" not in dumped
+
+
+def test_guidance_runtime_thread_safe_concurrent_recorders(tmp_path: Path) -> None:
+    vault, _, _ = _setup_two_card_vault(tmp_path)
+    runtime = GuidanceRuntime(vault, max_invocations=50)
+    errors: list[BaseException] = []
+
+    def _worker(idx: int) -> None:
+        try:
+            with runtime.record(f"inv_t_{idx}") as rec:
+                rec.inject_system_prompt("Base", "net revenue")
+                rec.record_tool_call("run_sql", {"idx": idx})
+                rec.record_final_response(f"Answer {idx}")
+                rec.record_session_state({})
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert len(runtime.list_invocation_ids()) == 12
+
+
+# ---------------------------------------------------------------------------
+# 4. Generic Callable Runner (guidevault eval --target & run_target_eval)
+# ---------------------------------------------------------------------------
+
+
+def test_target_eval_6step_preimport_tamper_gate_zero_pack_or_target_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault, _, _ = _setup_promoted_target_vault(
+        tmp_path,
+        with_oracle=True,
+        add_unrelated_active=True,
+    )
+
+    pack_factory_calls = 0
+    target_calls = 0
+
+    def _spy_pack_factory() -> DomainPack:
+        nonlocal pack_factory_calls
+        pack_factory_calls += 1
+        return DomainPack(
+            name="m6pack",
+            domain="m6pack",
+            invariant_checkers={},
+            oracle_runners={"m6pack.region_oracle": _ParameterizedOracle()},
+            sweep_profiles={},
+        )
+
+    def _spy_target(case: CompiledEvalCaseSpec, runtime: GuidanceRuntime) -> dict[str, Any]:
+        nonlocal target_calls
+        target_calls += 1
+        del runtime
+        return {"eval_id": case.eval_id, "invocation_id": "inv_x", "user_prompt": case.user_prompt}
+
+    _register_ephemeral_module(
+        monkeypatch,
+        "_m6_spy_pack_mod",
+        {"get_pack": _spy_pack_factory},
+    )
+    _register_ephemeral_module(
+        monkeypatch,
+        "_m6_spy_target_mod",
+        {"run_case": _spy_target},
+    )
+
+    # Registry with an unloaded entry point for m6pack
+    reg = DomainPackRegistry(discover=False)
+    reg._entry_points["m6pack"] = EntryPoint(  # type: ignore[attr-defined]
+        name="m6pack",
+        value="_m6_spy_pack_mod:get_pack",
+        group=DomainPackRegistry.ENTRY_POINT_GROUP,
+    )
+
+    # Case A: Tampered UNRELATED active card -> TamperOrUnapprovedError BEFORE pack or target!
+    unrelated_path = vault / "guidance" / "unrelated_card.md"
+    orig_unrelated = unrelated_path.read_text(encoding="utf-8")
+    unrelated_path.write_text(orig_unrelated + "\nTampered!\n", encoding="utf-8")
+    with pytest.raises(TamperOrUnapprovedError):
+        evaluate_vault_checks(
+            vault,
+            card_ids=["card_m6_rev"],
+            target_spec="_m6_spy_target_mod:run_case",
+            registry=reg,
+        )
+    assert pack_factory_calls == 0
+    assert target_calls == 0
+    unrelated_path.write_text(orig_unrelated, encoding="utf-8")
+
+    # Case B: Tampered SELECTED active card -> TamperOrUnapprovedError BEFORE pack or target!
+    selected_path = vault / "guidance" / "card_m6_rev.md"
+    orig_selected = selected_path.read_text(encoding="utf-8")
+    selected_path.write_text(orig_selected + "\nTampered selected!\n", encoding="utf-8")
+    with pytest.raises(TamperOrUnapprovedError):
+        evaluate_vault_checks(
+            vault,
+            card_ids=["card_m6_rev"],
+            target_spec="_m6_spy_target_mod:run_case",
+            registry=reg,
+        )
+    assert pack_factory_calls == 0
+    assert target_calls == 0
+    selected_path.write_text(orig_selected, encoding="utf-8")
+
+    # Case C: Corrupt state/approvals.jsonl -> TamperOrUnapprovedError BEFORE pack or target!
+    approvals_path = vault / APPROVALS_REL_PATH
+    orig_approvals = approvals_path.read_text(encoding="utf-8")
+    approvals_path.write_text("{corrupt\n", encoding="utf-8")
+    with pytest.raises(TamperOrUnapprovedError):
+        evaluate_vault_checks(
+            vault,
+            card_ids=["card_m6_rev"],
+            target_spec="_m6_spy_target_mod:run_case",
+            registry=reg,
+        )
+    assert pack_factory_calls == 0
+    assert target_calls == 0
+    approvals_path.write_text(orig_approvals, encoding="utf-8")
+
+    # Case D: Genuinely stale checks.json with VALID approvals -> StaleEvalSpecError, 0 target calls
+    selected_path.write_text(orig_selected + "\nReapproved updated rule.\n", encoding="utf-8")
+    updated_card = next(c for c in load_guidance_cards(vault) if c.id == "card_m6_rev")
+    append_approval(
+        vault,
+        card_id=updated_card.id,
+        spec_hash=updated_card.spec_hash,
+        approved_by="alice",
+        action=ApprovalAction.APPROVE,
+        note="reapproved without recompile",
+    )
+    with pytest.raises(StaleEvalSpecError):
+        evaluate_vault_checks(
+            vault,
+            card_ids=["card_m6_rev"],
+            target_spec="_m6_spy_target_mod:run_case",
+            registry=reg,
+        )
+    assert target_calls == 0
+
+
+def test_target_eval_omitted_params_canonical_projection_and_conflict_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault, _, reg = _setup_promoted_target_vault(tmp_path, with_oracle=True)
+
+    # Target returns Mapping with OMITTED params AND attempts to mutate case_copy.params!
+    def _omitted_params_target(
+        case: CompiledEvalCaseSpec,
+        runtime: GuidanceRuntime,
+    ) -> dict[str, Any]:
+        region = case.params["region"]
+        case.params["region"] = "MUTATED_BY_TARGET"
+        with runtime.record(f"inv_{case.slice_id}") as rec:
+            rec.inject_system_prompt("System.", case.user_prompt)
+            rec.record_final_response(f"Computed net revenue for region={region}.")
+            rec.record_session_state({})
+        record = rec.to_case_record(eval_id=case.eval_id)
+        dumped = record.model_dump(mode="json")
+        dumped.pop("params", None)
+        return dumped
+
+    _register_ephemeral_module(
+        monkeypatch,
+        "_m6_omitted_target",
+        {"run_case": _omitted_params_target},
+    )
+
+    report = evaluate_vault_checks(
+        vault,
+        card_ids=["card_m6_rev"],
+        target_spec="_m6_omitted_target:run_case",
+        registry=reg,
+    )
+    assert report.driver == "target"
+    assert report.exit_code is EvalExitCode.PASS
+    assert report.failed == 0
+    assert report.errored == 0
+    assert report.passed == 8  # (3 invariants + 1 oracle) x 2 slices
+
+    # Conflicting nonempty record.params -> rejected as target_execution ERROR row
+    def _conflict_params_target(
+        case: CompiledEvalCaseSpec,
+        runtime: GuidanceRuntime,
+    ) -> dict[str, Any]:
+        del runtime
+        return {
+            "eval_id": case.eval_id,
+            "invocation_id": f"inv_bad_{case.slice_id}",
+            "user_prompt": case.user_prompt,
+            "params": {"region": "WRONG_REGION"},
+            "final_response": "net revenue",
+            "session_state_empty": True,
+        }
+
+    _register_ephemeral_module(
+        monkeypatch,
+        "_m6_conflict_target",
+        {"run_case": _conflict_params_target},
+    )
+    bad_report = evaluate_vault_checks(
+        vault,
+        card_ids=["card_m6_rev"],
+        target_spec="_m6_conflict_target:run_case",
+        registry=reg,
+    )
+    assert bad_report.exit_code is EvalExitCode.ERROR
+    assert bad_report.errored == 2
+    assert all(r.check_id == "target_execution" for r in bad_report.results)
+    assert all(r.kind == "core.target_execution" for r in bad_report.results)
+
+
+def test_target_eval_supports_async_def_callable_instance_and_custom_awaitable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault, _, reg = _setup_promoted_target_vault(tmp_path, with_oracle=False)
+
+    async def _async_fn(case: CompiledEvalCaseSpec, runtime: GuidanceRuntime) -> CaseRunRecord:
+        await asyncio.sleep(0)
+        with runtime.record(f"inv_async_{case.slice_id}") as rec:
+            rec.inject_system_prompt("Base", case.user_prompt)
+            rec.record_final_response("Computed net revenue.")
+            rec.record_session_state({})
+        return rec.to_case_record(eval_id=case.eval_id)
+
+    class _CallableInstance:
+        def __call__(self, case: CompiledEvalCaseSpec, runtime: GuidanceRuntime) -> CaseRunRecord:
+            with runtime.record(f"inv_cls_{case.slice_id}") as rec:
+                rec.inject_system_prompt("Base", case.user_prompt)
+                rec.record_final_response("Computed net revenue.")
+                rec.record_session_state({})
+            return rec.to_case_record(eval_id=case.eval_id)
+
+    class _CustomAwaitable:
+        def __init__(self, case: CompiledEvalCaseSpec, runtime: GuidanceRuntime) -> None:
+            self._case = case
+            self._runtime = runtime
+
+        def __await__(self) -> Generator[Any, None, CaseRunRecord]:
+            yield from asyncio.sleep(0).__await__()
+            with self._runtime.record(f"inv_await_{self._case.slice_id}") as rec:
+                rec.inject_system_prompt("Base", self._case.user_prompt)
+                rec.record_final_response("Computed net revenue.")
+                rec.record_session_state({})
+            return rec.to_case_record(eval_id=self._case.eval_id)
+
+    def _custom_awaitable_target(
+        case: CompiledEvalCaseSpec,
+        runtime: GuidanceRuntime,
+    ) -> _CustomAwaitable:
+        return _CustomAwaitable(case, runtime)
+
+    _register_ephemeral_module(
+        monkeypatch,
+        "_m6_callable_kinds",
+        {
+            "async_fn": _async_fn,
+            "callable_obj": _CallableInstance(),
+            "custom_await": _custom_awaitable_target,
+        },
+    )
+
+    for attr in ("async_fn", "callable_obj", "custom_await"):
+        report = evaluate_vault_checks(
+            vault,
+            card_ids=["card_m6_rev"],
+            target_spec=f"_m6_callable_kinds:{attr}",
+            registry=reg,
+        )
+        assert report.exit_code is EvalExitCode.PASS, (attr, report)
+        assert report.driver == "target"
+
+
+async def test_target_eval_rejects_pending_and_completed_foreign_loop_futures_and_tasks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault, _, reg = _setup_promoted_target_vault(tmp_path, with_oracle=False)
+    outer_loop = asyncio.get_running_loop()
+
+    # Build a completed task on the outer (foreign) loop
+    async def _done_coro() -> dict[str, Any]:
+        return {
+            "eval_id": "card_m6_rev__emea",
+            "invocation_id": "inv_foreign_task",
+            "user_prompt": "Compute net revenue for EMEA.",
+            "final_response": "net revenue",
+            "session_state_empty": True,
+        }
+
+    completed_task: asyncio.Task[dict[str, Any]] = outer_loop.create_task(_done_coro())
+    await completed_task
+
+    def _pending_future_target(
+        case: CompiledEvalCaseSpec,
+        runtime: GuidanceRuntime,
+    ) -> asyncio.Future[dict[str, Any]]:
+        del case, runtime
+        return outer_loop.create_future()
+
+    def _completed_future_target(
+        case: CompiledEvalCaseSpec,
+        runtime: GuidanceRuntime,
+    ) -> asyncio.Future[dict[str, Any]]:
+        del runtime
+        fut: asyncio.Future[dict[str, Any]] = outer_loop.create_future()
+        fut.set_result(
+            {
+                "eval_id": case.eval_id,
+                "invocation_id": f"inv_done_fut_{case.slice_id}",
+                "user_prompt": case.user_prompt,
+                "final_response": "net revenue",
+                "session_state_empty": True,
+            }
+        )
+        return fut
+
+    def _completed_task_target(
+        case: CompiledEvalCaseSpec,
+        runtime: GuidanceRuntime,
+    ) -> asyncio.Task[dict[str, Any]]:
+        del case, runtime
+        return completed_task
+
+    _register_ephemeral_module(
+        monkeypatch,
+        "_m6_foreign_loop_targets",
+        {
+            "pending_fut": _pending_future_target,
+            "completed_fut": _completed_future_target,
+            "completed_task": _completed_task_target,
+        },
+    )
+
+    for attr in ("pending_fut", "completed_fut", "completed_task"):
+        report = evaluate_vault_checks(
+            vault,
+            card_ids=["card_m6_rev"],
+            target_spec=f"_m6_foreign_loop_targets:{attr}",
+            registry=reg,
+        )
+        assert report.exit_code is EvalExitCode.ERROR, (attr, report)
+        assert report.errored == 2, (attr, report)
+        assert all(r.check_id == "target_execution" for r in report.results)
+        assert all("another event loop" in r.message for r in report.results)
+
+
+def test_target_eval_mid_sweep_tamper_propagates_sync_and_async(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault, _, reg = _setup_promoted_target_vault(tmp_path, with_oracle=False)
+    card_path = vault / "guidance" / "card_m6_rev.md"
+    original_card = card_path.read_text(encoding="utf-8")
+
+    def _sync_tamper_target(case: CompiledEvalCaseSpec, runtime: GuidanceRuntime) -> CaseRunRecord:
+        card_path.write_text(original_card + "\nMid-sweep tamper!\n", encoding="utf-8")
+        with runtime.record(f"inv_st_{case.slice_id}") as rec:
+            rec.inject_system_prompt("Base", case.user_prompt)
+        return rec.to_case_record(eval_id=case.eval_id)
+
+    async def _async_tamper_target(
+        case: CompiledEvalCaseSpec,
+        runtime: GuidanceRuntime,
+    ) -> CaseRunRecord:
+        await asyncio.sleep(0)
+        card_path.write_text(original_card + "\nMid-sweep async tamper!\n", encoding="utf-8")
+        with runtime.record(f"inv_at_{case.slice_id}") as rec:
+            rec.inject_system_prompt("Base", case.user_prompt)
+        return rec.to_case_record(eval_id=case.eval_id)
+
+    _register_ephemeral_module(
+        monkeypatch,
+        "_m6_mid_tamper",
+        {
+            "sync_tamper": _sync_tamper_target,
+            "async_tamper": _async_tamper_target,
+        },
+    )
+
+    for attr in ("sync_tamper", "async_tamper"):
+        card_path.write_text(original_card, encoding="utf-8")
+        with pytest.raises(TamperOrUnapprovedError):
+            evaluate_vault_checks(
+                vault,
+                card_ids=["card_m6_rev"],
+                target_spec=f"_m6_mid_tamper:{attr}",
+                registry=reg,
+            )
+
+
+async def test_target_eval_mid_sweep_tamper_propagates_under_running_loop_worker_thread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault, _, reg = _setup_promoted_target_vault(tmp_path, with_oracle=False)
+    card_path = vault / "guidance" / "card_m6_rev.md"
+    original_card = card_path.read_text(encoding="utf-8")
+
+    async def _worker_tamper_target(
+        case: CompiledEvalCaseSpec,
+        runtime: GuidanceRuntime,
+    ) -> CaseRunRecord:
+        await asyncio.sleep(0)
+        card_path.write_text(original_card + "\nWorker-thread tamper!\n", encoding="utf-8")
+        with runtime.record(f"inv_wt_{case.slice_id}") as rec:
+            rec.inject_system_prompt("Base", case.user_prompt)
+        return rec.to_case_record(eval_id=case.eval_id)
+
+    _register_ephemeral_module(
+        monkeypatch,
+        "_m6_worker_tamper",
+        {"run_case": _worker_tamper_target},
+    )
+
+    with pytest.raises(TamperOrUnapprovedError):
+        evaluate_vault_checks(
+            vault,
+            card_ids=["card_m6_rev"],
+            target_spec="_m6_worker_tamper:run_case",
+            registry=reg,
+        )
+
+
+def test_target_eval_ordinary_error_continues_remaining_cases_and_cli_integration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault, _, _ = _setup_promoted_target_vault(tmp_path, with_oracle=False)
+    secret_tok = "sk" + "-" + ("W" * 24)
+
+    def _partial_error_target(
+        case: CompiledEvalCaseSpec,
+        runtime: GuidanceRuntime,
+    ) -> CaseRunRecord:
+        if case.slice_id == "emea":
+            raise ValueError(f"synthetic target failure leaking {secret_tok}")
+        with runtime.record(f"inv_ok_{case.slice_id}") as rec:
+            rec.inject_system_prompt("Base", case.user_prompt)
+            rec.record_final_response("Computed net revenue for APAC.")
+            rec.record_session_state({})
+        return rec.to_case_record(eval_id=case.eval_id)
+
+    _register_ephemeral_module(
+        monkeypatch,
+        "_m6_partial_target",
+        {"run_case": _partial_error_target, "not_callable": 123},
+    )
+
+    # CLI --target executes both cases: EMEA ERROR (redacted), APAC PASS -> exit 2 + report written
+    rc = cli_main(
+        [
+            "eval",
+            "--vault",
+            str(vault),
+            "--card",
+            "card_m6_rev",
+            "--target",
+            "_m6_partial_target:run_case",
+            "--run-id",
+            "m6_partial_run",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == int(EvalExitCode.ERROR)
+    assert secret_tok not in captured.err
+
+    report_path = vault / "state" / "reports" / "m6_partial_run.json"
+    assert report_path.is_file()
+    report_data = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report_data["driver"] == "target"
+    assert report_data["exit_code"] == 2
+    assert report_data["errored"] == 1
+    assert report_data["passed"] == 3  # APAC passed all 3 invariants
+    assert secret_tok not in report_path.read_text(encoding="utf-8")
+
+    # Malformed / non-callable target -> exit 2 / EvalRuntimeError
+    for bad_spec in (
+        "no_colon",
+        ":missing_mod",
+        "missing_attr:",
+        "_m6_partial_target:not_callable",
+    ):
+        with pytest.raises(EvalRuntimeError):
+            evaluate_vault_checks(
+                vault,
+                card_ids=["card_m6_rev"],
+                target_spec=bad_spec,
+            )
+
+    # Mismatched eval_id and unsupported return type -> target_execution ERROR rows
+    def _bad_eval_id_target(case: CompiledEvalCaseSpec, runtime: GuidanceRuntime) -> dict[str, Any]:
+        del runtime
+        return {
+            "eval_id": "wrong_eval_id",
+            "invocation_id": f"inv_wrong_{case.slice_id}",
+            "user_prompt": case.user_prompt,
+        }
+
+    def _bad_type_target(case: CompiledEvalCaseSpec, runtime: GuidanceRuntime) -> int:
+        del case, runtime
+        return 42
+
+    _register_ephemeral_module(
+        monkeypatch,
+        "_m6_invalid_returns",
+        {"bad_eval_id": _bad_eval_id_target, "bad_type": _bad_type_target},
+    )
+    for attr in ("bad_eval_id", "bad_type"):
+        rep = evaluate_vault_checks(
+            vault,
+            card_ids=["card_m6_rev"],
+            target_spec=f"_m6_invalid_returns:{attr}",
+        )
+        assert rep.exit_code is EvalExitCode.ERROR
+        assert rep.errored == 2
+        assert all(r.check_id == "target_execution" for r in rep.results)
+
+    # Mutual exclusivity of --traces, --app, --target
+    with pytest.raises(EvalRuntimeError):
+        evaluate_vault_checks(
+            vault,
+            card_ids=["card_m6_rev"],
+            traces_path=tmp_path / "x.jsonl",
+            target_spec="_m6_partial_target:run_case",
+        )
+
+    # Direct run_target_eval enforces runtime.vault_root consistency and pre-import tamper gate
+    other_vault = init_vault(tmp_path / "other_vault")
+    other_rt = GuidanceRuntime(other_vault)
+    with pytest.raises(EvalRuntimeError, match="vault_root"):
+        run_target_eval(vault, "_m6_partial_target:run_case", [], runtime=other_rt)
+
+    # Direct run_target_eval fails closed BEFORE importing target on tampered vault
+    card_file = vault / "guidance" / "card_m6_rev.md"
+    orig_card = card_file.read_text(encoding="utf-8")
+    card_file.write_text(orig_card + "\nTampered direct.\n", encoding="utf-8")
+    with pytest.raises(TamperOrUnapprovedError):
+        run_target_eval(vault, "nonexistent_mod_never_imported:fn", [])
+    card_file.write_text(orig_card, encoding="utf-8")
+
+    # Cancellation propagates immediately (never downgraded to ERROR row)
+    async def _cancelled_target(
+        case: CompiledEvalCaseSpec,
+        runtime: GuidanceRuntime,
+    ) -> CaseRunRecord:
+        del case, runtime
+        raise asyncio.CancelledError("cancelled")
+
+    _register_ephemeral_module(
+        monkeypatch,
+        "_m6_cancelled_target",
+        {"run_case": _cancelled_target},
+    )
+    with pytest.raises(asyncio.CancelledError):
+        evaluate_vault_checks(
+            vault,
+            card_ids=["card_m6_rev"],
+            target_spec="_m6_cancelled_target:run_case",
+        )
