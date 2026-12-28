@@ -1446,6 +1446,7 @@ class _OuterProjectionInfo:
     is_direct_column: bool
     proj_table: str | None
     proj_col: str | None
+    body_ast: exp.Expr | None
     body_sql: str
 
 
@@ -1457,16 +1458,16 @@ class _OuterWildcardInfo:
     qualified_star_tables: frozenset[str]
 
 
-def _normalize_expr_sql_preserve_literals(expr: exp.Expr) -> str:
-    """Render an expression with case-insensitive identifiers while preserving literal case."""
+def _normalize_expr_ast_preserve_literals(expr: exp.Expr) -> exp.Expr:
+    """Clone AST with lowercased quoted identifiers while preserving literal case."""
     cloned = _unwrap_paren(expr.copy())
     for node in cloned.walk():
         if isinstance(node, exp.Identifier):
             node.set("this", node.name.lower())
-            node.set("quoted", False)
+            node.set("quoted", True)
         elif isinstance(node, exp.Anonymous) and isinstance(node.this, str):
             node.set("this", node.this.lower())
-    return cloned.sql(dialect="sqlite")
+    return cloned
 
 
 def _extract_outer_projections(
@@ -1480,13 +1481,15 @@ def _extract_outer_projections(
     for proj in select.expressions:
         if isinstance(proj, exp.Star):
             has_bare_star = True
+            norm_ast = _normalize_expr_ast_preserve_literals(proj)
             projections.append(
                 _OuterProjectionInfo(
                     output_name=None,
                     is_direct_column=False,
                     proj_table=None,
                     proj_col=None,
-                    body_sql=_normalize_expr_sql_preserve_literals(proj),
+                    body_ast=norm_ast,
+                    body_sql=norm_ast.sql(dialect="sqlite", identify=True),
                 )
             )
             continue
@@ -1497,13 +1500,15 @@ def _extract_outer_projections(
                 qualified_star_tables.add(star_tbl)
             else:
                 has_bare_star = True
+            norm_ast = _normalize_expr_ast_preserve_literals(proj)
             projections.append(
                 _OuterProjectionInfo(
                     output_name=None,
                     is_direct_column=False,
                     proj_table=None,
                     proj_col=None,
-                    body_sql=_normalize_expr_sql_preserve_literals(proj),
+                    body_ast=norm_ast,
+                    body_sql=norm_ast.sql(dialect="sqlite", identify=True),
                 )
             )
             continue
@@ -1526,15 +1531,19 @@ def _extract_outer_projections(
             proj_col = None
             is_direct_col = False
 
+        norm_body_ast = (
+            _normalize_expr_ast_preserve_literals(body) if isinstance(body, exp.Expr) else None
+        )
         projections.append(
             _OuterProjectionInfo(
                 output_name=output_name,
                 is_direct_column=is_direct_col,
                 proj_table=proj_table,
                 proj_col=proj_col,
+                body_ast=norm_body_ast,
                 body_sql=(
-                    _normalize_expr_sql_preserve_literals(body)
-                    if isinstance(body, exp.Expr)
+                    norm_body_ast.sql(dialect="sqlite", identify=True)
+                    if norm_body_ast is not None
                     else ""
                 ),
             )
@@ -1640,11 +1649,15 @@ def _resolve_order_expr_output_names(
         return resolved_qual
 
     # 3. Exact identifier-normalized AST expression matching a projected alias (preserving literals)
-    inner_sql = _normalize_expr_sql_preserve_literals(inner)
+    inner_ast = _normalize_expr_ast_preserve_literals(inner)
+    inner_sql = inner_ast.sql(dialect="sqlite", identify=True)
     return {
         proj.output_name
         for proj in projections
-        if proj.body_sql == inner_sql and proj.output_name is not None
+        if proj.body_ast is not None
+        and proj.body_ast == inner_ast
+        and proj.body_sql == inner_sql
+        and proj.output_name is not None
     }
 
 
