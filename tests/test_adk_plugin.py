@@ -9,6 +9,15 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+
+from tests._optional_deps import has_google_adk, has_tiergate
+
+if not (has_google_adk() and has_tiergate()):
+    pytest.skip(
+        "requires optional extra guidevault[adk] and dev companion tiergate",
+        allow_module_level=True,
+    )
+
 from google.adk.agents import LlmAgent
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.apps import App

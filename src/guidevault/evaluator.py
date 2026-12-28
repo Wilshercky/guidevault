@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
-import concurrent.futures
-import importlib
 import json
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -32,13 +29,11 @@ from guidevault.models import (
     CheckVerdict,
     EvalExitCode,
     EvalReport,
-    InjectedCardRef,
     InvocationTrace,
     validate_safe_identifier,
 )
 from guidevault.registry import DomainPackRegistry
 from guidevault.review_note import validate_review_note_relpath_on_disk
-from guidevault.trace import sanitize_trace_text, sanitize_trace_value
 from guidevault.vault import ensure_within_vault
 
 
@@ -160,206 +155,19 @@ def load_trace_records_jsonl(traces_path: Path | str) -> dict[str, CaseRunRecord
     return records
 
 
-def _load_adk_app(app_spec: str) -> Any:
-    """Lazily load <pkg.mod:attr> and verify it resolves to a google.adk.apps.App."""
-    if ":" not in app_spec:
-        raise EvalRuntimeError(
-            f"Invalid --app specifier {app_spec!r}: expected '<module.path>:<attr>'."
-        )
-    mod_name, attr_path = app_spec.split(":", maxsplit=1)
-    mod_name = mod_name.strip()
-    attr_path = attr_path.strip()
-    if not mod_name or not attr_path:
-        raise EvalRuntimeError(
-            f"Invalid --app specifier {app_spec!r}: module and attribute must be non-empty."
-        )
-
-    try:
-        obj: Any = importlib.import_module(mod_name)
-        for part in attr_path.split("."):
-            obj = getattr(obj, part)
-    except (GuidevaultError, asyncio.CancelledError):
-        raise
-    except Exception as exc:
-        raise EvalRuntimeError(f"Unable to load ADK app {app_spec!r}: {exc}") from exc
-
-    if callable(obj):
-        try:
-            obj = obj()
-        except GuidevaultError:
-            raise
-        except Exception as exc:
-            raise EvalRuntimeError(f"ADK app factory {app_spec!r} failed: {exc}") from exc
-
-    from google.adk.apps import App
-
-    if not isinstance(obj, App):
-        raise EvalRuntimeError(
-            f"--app {app_spec!r} resolved to {type(obj).__name__}, expected google.adk.apps.App."
-        )
-    return obj
-
-
-async def _run_adk_app_cases_async(
-    app: Any,
-    checks_list: Sequence[ChecksSpec],
-) -> dict[str, CaseRunRecord]:
-    """Execute compiled cases against a core ADK App via Runner(app=app) (zero adk[eval])."""
-    from google.adk.runners import Runner
-    from google.adk.sessions import InMemorySessionService
-    from google.genai import types
-
-    from guidevault.adk_plugin import GuidevaultAdkPlugin
-
-    gv_plugins = [
-        p for p in (getattr(app, "plugins", None) or ()) if isinstance(p, GuidevaultAdkPlugin)
-    ]
-    gv_plugin: GuidevaultAdkPlugin | None = gv_plugins[0] if gv_plugins else None
-    all_plugins = tuple(getattr(app, "plugins", None) or ())
-
-    records: dict[str, CaseRunRecord] = {}
-    for checks in checks_list:
-        for case in checks.cases:
-            session_service = InMemorySessionService()
-            runner = Runner(
-                app=app,
-                session_service=session_service,
-                auto_create_session=True,
-            )
-            session_id = f"eval_{case.eval_id}"
-            user_id = "eval_user"
-
-            tool_calls: list[dict[str, Any]] = []
-            tool_responses: list[dict[str, Any]] = []
-            final_texts: list[str] = []
-            last_inv_id = f"{case.eval_id}__1"
-
-            try:
-                async for event in runner.run_async(
-                    user_id=user_id,
-                    session_id=session_id,
-                    new_message=types.Content(
-                        role="user",
-                        parts=[types.Part.from_text(text=case.user_prompt)],
-                    ),
-                ):
-                    ev_inv_id = getattr(event, "invocation_id", None)
-                    if isinstance(ev_inv_id, str) and ev_inv_id:
-                        last_inv_id = ev_inv_id
-
-                    content = getattr(event, "content", None)
-                    parts = getattr(content, "parts", None) if content is not None else None
-                    text_parts: list[str] = []
-                    if parts:
-                        for part in parts:
-                            text = getattr(part, "text", None)
-                            if isinstance(text, str) and text:
-                                text_parts.append(sanitize_trace_text(text))
-                            fn_call = getattr(part, "function_call", None)
-                            if fn_call is not None:
-                                tool_calls.append(
-                                    {
-                                        "name": str(getattr(fn_call, "name", "")),
-                                        "args": sanitize_trace_value(
-                                            getattr(fn_call, "args", None) or {}
-                                        ),
-                                    }
-                                )
-                            fn_resp = getattr(part, "function_response", None)
-                            if fn_resp is not None:
-                                tool_responses.append(
-                                    {
-                                        "name": str(getattr(fn_resp, "name", "")),
-                                        "response": sanitize_trace_value(
-                                            getattr(fn_resp, "response", None) or {}
-                                        ),
-                                    }
-                                )
-
-                    is_final_fn = getattr(event, "is_final_response", None)
-                    if callable(is_final_fn) and bool(is_final_fn()) and text_parts:
-                        final_texts.append("\n".join(text_parts))
-            except (GuidevaultError, asyncio.CancelledError):
-                raise
-            except Exception as exc:
-                raise EvalRuntimeError(
-                    f"ADK Runner execution failed for eval_id {case.eval_id!r}: {exc}"
-                ) from exc
-
-            # Explicitly observe session.state after execution (honest tri-state)
-            session = await session_service.get_session(
-                app_name=app.name,
-                user_id=user_id,
-                session_id=session_id,
-            )
-            observed_state_empty: bool | None = None
-            observed_keys: tuple[str, ...] = ()
-            if session is not None:
-                raw_state: Any = getattr(session, "state", None)
-                if isinstance(raw_state, Mapping):
-                    typed_state = cast(Mapping[Any, Any], raw_state)
-                    observed_state_empty = len(typed_state) == 0
-                    observed_keys = tuple(sorted(sanitize_trace_text(str(k)) for k in typed_state))
-
-            injected_cards: tuple[InjectedCardRef, ...] = ()
-            if gv_plugin is not None:
-                injected_cards = gv_plugin.get_injected_cards(last_inv_id)
-                plugin_rec = gv_plugin.get_case_run_record(last_inv_id, eval_id=case.eval_id)
-                if plugin_rec.session_state_empty is False:
-                    observed_state_empty = False
-                    merged_keys = set(observed_keys) | set(plugin_rec.session_state_keys)
-                    observed_keys = tuple(sorted(merged_keys))
-
-            audit_events: list[dict[str, Any]] = []
-            for plugin in all_plugins:
-                raw_audits = getattr(plugin, "audit_events", None)
-                if not raw_audits:
-                    continue
-                for item in raw_audits:
-                    if hasattr(item, "model_dump"):
-                        dumped = cast(dict[str, Any], item.model_dump(mode="json"))
-                    elif isinstance(item, Mapping):
-                        dumped = dict(cast(Mapping[str, Any], item))
-                    else:
-                        continue
-                    item_inv = dumped.get("invocation_id")
-                    if item_inv in (None, "", last_inv_id):
-                        audit_events.append(cast(dict[str, Any], sanitize_trace_value(dumped)))
-
-            final_response = final_texts[-1] if final_texts else None
-            records[case.eval_id] = CaseRunRecord(
-                eval_id=case.eval_id,
-                invocation_id=last_inv_id,
-                params=dict(case.params),
-                user_prompt=case.user_prompt,
-                injected_cards=injected_cards,
-                tool_calls=tuple(tool_calls),
-                tool_responses=tuple(tool_responses),
-                final_response=final_response,
-                audit_events=tuple(audit_events),
-                session_state_empty=observed_state_empty,
-                session_state_keys=observed_keys,
-                session_state_mutated=observed_state_empty is False,
-            )
-
-    return records
-
-
 def run_adk_app_eval(
     app_spec: str,
     checks_list: Sequence[ChecksSpec],
 ) -> dict[str, CaseRunRecord]:
     """Run all compiled cases against <pkg.mod:app> via core ADK Runner."""
-    app = _load_adk_app(app_spec)
-    coro = _run_adk_app_cases_async(app, checks_list)
     try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(coro)
-
-    # Already inside a running event loop: execute cleanly in a dedicated thread.
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+        from guidevault.adapters.adk import run_adk_app_eval as _adapter_run_adk_app_eval
+    except ImportError as exc:
+        raise EvalRuntimeError(
+            "The --app ADK evaluator driver requires optional extra 'adk' ('google-adk'). "
+            "Install it with: pip install 'guidevault[adk]'"
+        ) from exc
+    return _adapter_run_adk_app_eval(app_spec, checks_list)
 
 
 class CheckEvaluator:

@@ -13,12 +13,15 @@ import pytest
 import guidevault
 from guidevault.invariants import NoTiergateDenyChecker
 from guidevault.models import CaseRunRecord, CheckVerdict
+from tests._optional_deps import has_google_adk, has_sqlglot, has_tiergate
 
 
 def test_version_0_1_1_and_tiergate_0_5_0() -> None:
     assert guidevault.__version__ == "0.1.1"
-    assert importlib.metadata.version("tiergate") == "0.5.0"
-    assert importlib.metadata.version("google-adk") == "2.17.1"
+    if has_tiergate():
+        assert importlib.metadata.version("tiergate") == "0.5.0"
+    if has_google_adk():
+        assert importlib.metadata.version("google-adk") == "2.17.1"
 
 
 @pytest.mark.skipif(
@@ -266,8 +269,8 @@ def test_safety_invariants_reject_unsafe_call_1_even_when_call_2_is_safe(
 
 
 @pytest.mark.skipif(
-    importlib.util.find_spec("sqlglot") is None,
-    reason="requires optional extra guidevault[text2sql] (sqlglot)",
+    not (has_sqlglot() and has_google_adk() and has_tiergate()),
+    reason="requires guidevault[adk,text2sql] and dev companion tiergate",
 )
 async def test_tiergate_0_5_0_sibling_plugin_deny_payload_and_empty_session_state(
     tmp_path: Path,

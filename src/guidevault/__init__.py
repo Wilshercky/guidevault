@@ -138,7 +138,7 @@ from guidevault.vault import (
 )
 
 if TYPE_CHECKING:
-    from guidevault.adk_plugin import GuidevaultAdkPlugin
+    from guidevault.adapters.adk import GuidevaultAdkPlugin
 
 __version__ = "0.1.1"
 
@@ -146,7 +146,7 @@ __version__ = "0.1.1"
 def __getattr__(name: str) -> Any:
     """Lazily expose ADK adapter symbols without eagerly importing google-adk."""
     if name == "GuidevaultAdkPlugin":
-        from guidevault.adk_plugin import GuidevaultAdkPlugin
+        from guidevault.adapters.adk import GuidevaultAdkPlugin
 
         return GuidevaultAdkPlugin
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from google.adk.evaluation.eval_set import EvalSet
 from pydantic import BaseModel, ConfigDict
 
 from guidevault.cli import main as cli_main
@@ -40,6 +39,7 @@ from guidevault.models import (
 from guidevault.promote import promote_review_note
 from guidevault.registry import DomainPack, DomainPackRegistry
 from guidevault.vault import append_approval, init_vault, load_approvals, load_guidance_cards
+from tests._optional_deps import has_google_adk
 
 
 class _FormulaSpec(BaseModel):
@@ -214,20 +214,37 @@ def test_compile_dry_run_produces_valid_adk_evalset_and_checks_without_writing(
     assert list((vault / "evalsets").glob("*")) == []
     assert load_approvals(vault) == ()
 
-    # Validate emitted evalset JSON strictly against installed google-adk v2.17.1 EvalSet schema
-    parsed_evalset = EvalSet.model_validate_json(artifacts.evalset_json)
-    assert parsed_evalset.eval_set_id == "card_net_revenue"
-    assert parsed_evalset.creation_timestamp == 0.0
-    assert [c.eval_id for c in parsed_evalset.eval_cases] == [
+    # Validate emitted evalset JSON structure in core mode
+    raw_evalset = json.loads(artifacts.evalset_json)
+    assert raw_evalset["eval_set_id"] == "card_net_revenue"
+    assert raw_evalset["creation_timestamp"] == 0.0
+    assert [c["eval_id"] for c in raw_evalset["eval_cases"]] == [
         "card_net_revenue__emea_30d",
         "card_net_revenue__apac_90d",
     ]
-    for case in parsed_evalset.eval_cases:
-        assert case.conversation is not None
-        assert len(case.conversation) == 1
-        assert case.conversation[0].final_response is None
-        assert case.conversation[0].intermediate_data is None
-        assert case.conversation[0].creation_timestamp == 0.0
+    for raw_case in raw_evalset["eval_cases"]:
+        assert len(raw_case["conversation"]) == 1
+        assert raw_case["conversation"][0].get("final_response") is None
+        assert raw_case["conversation"][0].get("intermediate_data") is None
+        assert raw_case["conversation"][0]["creation_timestamp"] == 0.0
+
+    # Also validate strictly against installed google-adk EvalSet schema when [adk] is present
+    if has_google_adk():
+        from google.adk.evaluation.eval_set import EvalSet
+
+        parsed_evalset = EvalSet.model_validate_json(artifacts.evalset_json)
+        assert parsed_evalset.eval_set_id == "card_net_revenue"
+        assert parsed_evalset.creation_timestamp == 0.0
+        assert [c.eval_id for c in parsed_evalset.eval_cases] == [
+            "card_net_revenue__emea_30d",
+            "card_net_revenue__apac_90d",
+        ]
+        for case in parsed_evalset.eval_cases:
+            assert case.conversation is not None
+            assert len(case.conversation) == 1
+            assert case.conversation[0].final_response is None
+            assert case.conversation[0].intermediate_data is None
+            assert case.conversation[0].creation_timestamp == 0.0
 
     # Auto-injected core.guidance_injected present and pinned to card_spec_hash
     inv_kinds = [inv.kind for inv in artifacts.checks.property_invariants]

@@ -35,6 +35,7 @@ from guidevault.models import (
 from guidevault.promote import promote_review_note
 from guidevault.registry import DomainPack, DomainPackRegistry
 from guidevault.vault import init_vault, load_approvals
+from tests._optional_deps import has_google_adk
 
 
 class _OrchardSpec(BaseModel):
@@ -335,6 +336,7 @@ def test_r2_b8_domain_change_and_deleted_vault_sweep_fail_dry_run_promote_and_co
 # --- 4. B10: Import-time exception in --app loader becomes EvalRuntimeError (exit 2) ---
 
 
+@pytest.mark.skipif(not has_google_adk(), reason="requires optional extra guidevault[adk]")
 def test_r2_b10_app_module_import_runtime_error_exits_2(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -27,12 +27,153 @@ jobs:
       - name: Install Python 3.12
         run: uv python install 3.12
 
-      - name: Core-only install check (no sqlglot)
+      - name: Minimal 2-dep core smoke (zero extras, zero tiergate)
         run: |
-          uv sync --frozen --no-extra text2sql
-          uv run --no-sync python -c "import importlib.util, guidevault; assert importlib.util.find_spec('sqlglot') is None"
+          uv sync --frozen --no-dev --no-group test --no-extra adk --no-extra mcp --no-extra text2sql
+          uv run --no-sync guidevault --help > /dev/null
+          uv run --no-sync python - <<'PY'
+          import importlib.util
 
-      - name: Full dev + text2sql offline gate
+          import guidevault
+          from guidevault.errors import MissingDomainPackError
+          from guidevault.registry import DomainPackRegistry
+
+          assert (
+              importlib.util.find_spec("google") is None
+              or importlib.util.find_spec("google.adk") is None
+          )
+          assert importlib.util.find_spec("sqlglot") is None
+          assert importlib.util.find_spec("tiergate") is None
+          assert importlib.util.find_spec("mcp") is None
+
+          try:
+              _ = guidevault.GuidevaultAdkPlugin
+          except ImportError as exc:
+              assert "pip install 'guidevault[adk]'" in str(exc), str(exc)
+          else:
+              raise AssertionError("Expected ImportError when google-adk is absent")
+
+          registry = DomainPackRegistry()
+          try:
+              registry.get_pack("text2sql")
+          except MissingDomainPackError as exc:
+              assert exc.code == "MISSING_DOMAIN_PACK", exc.code
+          else:
+              raise AssertionError("Expected MISSING_DOMAIN_PACK when sqlglot is absent")
+          PY
+
+      - name: Isolated core-only unit tests (group test, zero extras, zero tiergate)
         run: |
-          uv sync --frozen --extra text2sql --group dev
+          uv sync --frozen --no-dev --group test --no-extra adk --no-extra mcp --no-extra text2sql
+          uv run --no-sync pytest
+          uv run --no-sync python - <<'PY'
+          import importlib.util
+
+          assert (
+              importlib.util.find_spec("google") is None
+              or importlib.util.find_spec("google.adk") is None
+          )
+          assert importlib.util.find_spec("sqlglot") is None
+          assert importlib.util.find_spec("tiergate") is None
+          assert importlib.util.find_spec("mcp") is None
+          PY
+
+      - name: Extra-isolated [adk] smoke (no sqlglot, mcp, or tiergate)
+        run: |
+          uv sync --frozen --no-dev --no-group test --extra adk --no-extra mcp --no-extra text2sql
+          uv run --no-sync python - <<'PY'
+          import importlib.util
+
+          import guidevault
+          import guidevault.adapters.adk
+          import guidevault.adk_plugin
+
+          assert (
+              guidevault.GuidevaultAdkPlugin
+              is guidevault.adk_plugin.GuidevaultAdkPlugin
+              is guidevault.adapters.adk.GuidevaultAdkPlugin
+          )
+          assert importlib.util.find_spec("sqlglot") is None
+          assert importlib.util.find_spec("tiergate") is None
+          assert importlib.util.find_spec("mcp") is None
+          PY
+
+      - name: Extra-isolated [text2sql] smoke (no google.adk, mcp, or tiergate)
+        run: |
+          uv sync --frozen --no-dev --no-group test --no-extra adk --no-extra mcp --extra text2sql
+          uv run --no-sync python - <<'PY'
+          import importlib.util
+
+          from guidevault.registry import DomainPackRegistry
+
+          pack = DomainPackRegistry().get_pack("text2sql")
+          assert pack.name == "text2sql"
+          assert (
+              importlib.util.find_spec("google") is None
+              or importlib.util.find_spec("google.adk") is None
+          )
+          assert importlib.util.find_spec("tiergate") is None
+          assert importlib.util.find_spec("mcp") is None
+          PY
+
+      - name: Installed-wheel paired [adk,text2sql] + tiergate[adk] demo smoke
+        run: |
+          WHEEL_TMP="$(mktemp -d)"
+          trap 'rm -rf "$WHEEL_TMP"' EXIT
+          uv build --wheel --out-dir "$WHEEL_TMP/dist"
+          WHEEL_FILE="$(echo "$WHEEL_TMP"/dist/*.whl)"
+          TG_VER="$(uv run --no-project python -c "import tomllib; from pathlib import Path; d = tomllib.loads(Path('uv.lock').read_text(encoding='utf-8')); print(next(p['version'] for p in d['package'] if p.get('name') == 'tiergate'))")"
+          uv venv "$WHEEL_TMP/venv" --python 3.12
+          uv pip install --python "$WHEEL_TMP/venv/bin/python" "${WHEEL_FILE}[adk,text2sql]" "tiergate[adk]==${TG_VER}"
+          "$WHEEL_TMP/venv/bin/python" -I - <<'PY'
+          import asyncio
+          import socket
+          import tempfile
+          from pathlib import Path
+
+          def _block(*args, **kwargs):
+              raise RuntimeError("Outbound sockets blocked in installed-wheel demo smoke")
+
+          socket.socket.connect = _block
+          socket.create_connection = _block
+
+          import guidevault
+          gv_file = Path(guidevault.__file__).resolve()
+          assert "site-packages" in gv_file.parts, str(gv_file)
+
+          from guidevault.packs.text2sql.demo_app import build_demo_app, run_demo_prompt_offline
+          from guidevault.packs.text2sql.fixture import build_acme_commerce_db
+          from guidevault.packs.text2sql.scenarios import seed_acme_vault
+
+          async def _main() -> None:
+              with tempfile.TemporaryDirectory() as td:
+                  root = Path(td)
+                  db_path = build_acme_commerce_db(root / "acme.sqlite", seed=42)
+                  vault = seed_acme_vault(root / "vault", promote_all=True, approved_by="sme_alice")
+                  bundle = build_demo_app(vault, db_path)
+                  res = await run_demo_prompt_offline(
+                      bundle,
+                      prompt=(
+                          "List the top 3 customers by net revenue in EMEA for 2026-Q1 "
+                          "(2026-01-01 to 2026-04-01)."
+                      ),
+                  )
+                  assert res.session_state == {}, res.session_state
+                  tool_names = [c.get("name") for c in res.record.tool_calls]
+                  assert tool_names == ["run_sql"], tool_names
+                  cards = sorted(ref.card_id for ref in res.record.injected_cards)
+                  expected_cards = [
+                      "net_revenue_top_customers",
+                      "no_join_fanout_order_metrics",
+                      "recognized_date_weighted_margin",
+                  ]
+                  assert cards == expected_cards, cards
+                  print("Installed-wheel paired demo smoke PASS:", gv_file, tool_names, cards)
+
+          asyncio.run(_main())
+          PY
+
+      - name: Full dev + extras offline gate
+        run: |
+          make sync
           make check

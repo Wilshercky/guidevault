@@ -45,14 +45,43 @@ jobs:
           print(f"Verified release tag matches pyproject.toml: {actual}")
           PY
 
-      - name: Core-only install check (no sqlglot, lazy google.adk)
+      - name: Core-only install check (2-dep core, zero extras, zero tiergate)
         run: |
-          uv sync --frozen --no-extra text2sql
-          uv run --no-sync python -c "import importlib.util, sys, guidevault; assert importlib.util.find_spec('sqlglot') is None; assert 'google.adk' not in sys.modules"
+          uv sync --frozen --no-dev --no-group test --no-extra adk --no-extra mcp --no-extra text2sql
+          uv run --no-sync python - <<'PY'
+          import importlib.util
 
-      - name: Full dev + text2sql offline gate
+          import guidevault
+          from guidevault.errors import MissingDomainPackError
+          from guidevault.registry import DomainPackRegistry
+
+          assert (
+              importlib.util.find_spec("google") is None
+              or importlib.util.find_spec("google.adk") is None
+          )
+          assert importlib.util.find_spec("sqlglot") is None
+          assert importlib.util.find_spec("tiergate") is None
+          assert importlib.util.find_spec("mcp") is None
+
+          try:
+              _ = guidevault.GuidevaultAdkPlugin
+          except ImportError as exc:
+              assert "pip install 'guidevault[adk]'" in str(exc), str(exc)
+          else:
+              raise AssertionError("Expected ImportError when google-adk is absent")
+
+          registry = DomainPackRegistry()
+          try:
+              registry.get_pack("text2sql")
+          except MissingDomainPackError as exc:
+              assert exc.code == "MISSING_DOMAIN_PACK", exc.code
+          else:
+              raise AssertionError("Expected MISSING_DOMAIN_PACK when sqlglot is absent")
+          PY
+
+      - name: Full dev + extras offline gate
         run: |
-          uv sync --frozen --extra text2sql --group dev
+          make sync
           make check
 
       - name: Build wheel and sdist
@@ -70,9 +99,51 @@ jobs:
           from pathlib import Path
 
           FORBIDDEN_DB_SUFFIXES = {".sqlite", ".sqlite3", ".db"}
-          expected_version = tomllib.loads(
-              Path("pyproject.toml").read_text(encoding="utf-8")
-          )["project"]["version"]
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          project = pyproject["project"]
+          expected_version = project["version"]
+
+          _SPEC_OP_RE = re.compile(r"^(?:===|==|!=|<=|>=|~=|<(?!>)|>)\S+$")
+          _REQ_PART_RE = re.compile(
+              r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\s*\[\s*([^\]]*?)\s*\])?\s*(.*)$"
+          )
+          _EXTRA_MARKER_RE = re.compile(r"""^\s*extra\s*==\s*(['"])([a-z0-9_-]+)\1\s*$""")
+
+          def _norm_pkg(name: str) -> str:
+              return re.sub(r"[-_.]+", "-", name).lower()
+
+          def _parse_req_part(raw_part: str) -> tuple[str, frozenset[str]]:
+              m = _REQ_PART_RE.match(raw_part)
+              assert m is not None, f"Unparseable requirement: {raw_part!r}"
+              pkg = _norm_pkg(m.group(1))
+              req_extras_raw = (m.group(2) or "").strip()
+              assert not req_extras_raw, f"Unexpected dependency extras in {raw_part!r}"
+              spec_raw = m.group(3).strip()
+              assert spec_raw, f"Unbounded requirement without version specifier: {raw_part!r}"
+              clauses = frozenset(
+                  re.sub(r"\s+", "", part) for part in spec_raw.split(",") if part.strip()
+              )
+              assert clauses, f"Empty version specifier in {raw_part!r}"
+              for clause in clauses:
+                  assert _SPEC_OP_RE.match(clause), (
+                      f"Invalid version specifier clause {clause!r} in {raw_part!r}"
+                  )
+              return pkg, clauses
+
+          expected_core_reqs = {_parse_req_part(r) for r in project["dependencies"]}
+          assert {pkg for pkg, _ in expected_core_reqs} == {"pydantic", "pyyaml"}, (
+              f"Unexpected core deps in pyproject.toml: {expected_core_reqs}"
+          )
+          opt_deps = project["optional-dependencies"]
+          expected_extras = {k.strip().lower() for k in opt_deps}
+          assert expected_extras == {"adk", "mcp", "text2sql"}, (
+              f"Unexpected optional extras in pyproject.toml: {expected_extras}"
+          )
+          expected_extra_reqs = {
+              (*_parse_req_part(r), extra_name.strip().lower())
+              for extra_name, reqs in opt_deps.items()
+              for r in reqs
+          }
 
           wheels = sorted(Path("dist").glob("*.whl"))
           sdists = sorted(Path("dist").glob("*.tar.gz"))
@@ -101,22 +172,51 @@ jobs:
                   f"Wheel Version={msg.get('Version')!r} != {expected_version!r}"
               )
 
-              provides_extras = [e.strip().lower() for e in msg.get_all("Provides-Extra", [])]
-              assert "eval" not in provides_extras, f"Unexpected eval extra: {provides_extras}"
+              provides_extras_list = [e.strip().lower() for e in msg.get_all("Provides-Extra", [])]
+              assert len(provides_extras_list) == len(set(provides_extras_list)), (
+                  f"Duplicate Provides-Extra entries: {provides_extras_list}"
+              )
+              provides_extras = set(provides_extras_list)
+              assert provides_extras == expected_extras, (
+                  f"Provides-Extra {provides_extras!r} != expected {expected_extras!r}"
+              )
 
-              saw_sqlglot = False
+              actual_core_reqs: list[tuple[str, frozenset[str]]] = []
+              actual_extra_reqs: list[tuple[str, frozenset[str], str]] = []
               for req in msg.get_all("Requires-Dist", []):
                   lowered = req.lower()
                   assert "google-adk[eval]" not in lowered, f"Forbidden google-adk[eval]: {req!r}"
-                  assert not re.search(r"""extra\s*==\s*['"]eval['"]""", lowered), (
-                      f"Forbidden eval extra requirement: {req!r}"
+                  assert "tiergate" not in lowered, (
+                      f"tiergate must not appear in wheel Requires-Dist: {req!r}"
                   )
-                  if "sqlglot" in lowered:
-                      saw_sqlglot = True
-                      assert re.search(r"""extra\s*==\s*['"]text2sql['"]""", lowered), (
-                          f"sqlglot must only appear as extra == 'text2sql', got: {req!r}"
+                  parts = req.split(";")
+                  assert len(parts) in (1, 2), f"Unexpected marker syntax in Requires-Dist: {req!r}"
+                  pkg_name, spec_clauses = _parse_req_part(parts[0])
+                  if len(parts) == 1:
+                      actual_core_reqs.append((pkg_name, spec_clauses))
+                  else:
+                      marker_match = _EXTRA_MARKER_RE.match(parts[1].lower())
+                      assert marker_match is not None, (
+                          f"Unexpected marker in Requires-Dist: {req!r}"
                       )
-              assert saw_sqlglot, "Expected optional sqlglot requirement under text2sql extra"
+                      extra_name = marker_match.group(2)
+                      assert extra_name in expected_extras, (
+                          f"Unexpected extra marker {extra_name!r} in Requires-Dist: {req!r}"
+                      )
+                      actual_extra_reqs.append((pkg_name, spec_clauses, extra_name))
+
+              assert len(actual_core_reqs) == len(set(actual_core_reqs)), (
+                  f"Duplicate core Requires-Dist entries: {actual_core_reqs}"
+              )
+              assert set(actual_core_reqs) == expected_core_reqs, (
+                  f"Core Requires-Dist {set(actual_core_reqs)!r} != {expected_core_reqs!r}"
+              )
+              assert len(actual_extra_reqs) == len(set(actual_extra_reqs)), (
+                  f"Duplicate extra Requires-Dist entries: {actual_extra_reqs}"
+              )
+              assert set(actual_extra_reqs) == expected_extra_reqs, (
+                  f"Extra Requires-Dist {set(actual_extra_reqs)!r} != {expected_extra_reqs!r}"
+              )
 
               ep_parser = configparser.ConfigParser()
               ep_parser.read_string(zf.read(ep_files[0]).decode("utf-8"))
@@ -170,8 +270,20 @@ jobs:
               expected_version,
           )
           assert importlib.metadata.version("guidevault") == expected_version
+          assert (
+              importlib.util.find_spec("google") is None
+              or importlib.util.find_spec("google.adk") is None
+          )
           assert importlib.util.find_spec("sqlglot") is None
-          assert "google.adk" not in sys.modules
+          assert importlib.util.find_spec("tiergate") is None
+          assert importlib.util.find_spec("mcp") is None
+
+          try:
+              _ = guidevault.GuidevaultAdkPlugin
+          except ImportError as exc:
+              assert "pip install 'guidevault[adk]'" in str(exc), str(exc)
+          else:
+              raise AssertionError("Expected ImportError when google-adk is absent")
 
           registry = DomainPackRegistry()
           try:
@@ -183,7 +295,7 @@ jobs:
 
           print(
               f"Smoke-installed core guidevault {guidevault.__version__} cleanly "
-              "(zero sqlglot, lazy google.adk, MISSING_DOMAIN_PACK verified)"
+              "(2-dep core, zero adk/sqlglot/tiergate/mcp, MISSING_DOMAIN_PACK verified)"
           )
           PY
 

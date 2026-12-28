@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
 import pytest
-from tiergate import Stage
-from tiergate.adapters.adk import AuditEvent
 
 from guidevault.cli import main as cli_main
 from guidevault.errors import GuidevaultError
@@ -27,6 +26,7 @@ from guidevault.trace import (
     save_invocation_trace,
 )
 from guidevault.vault import append_approval, init_vault, load_guidance_cards
+from tests._optional_deps import has_google_adk, has_tiergate
 
 
 def _seed_vault_with_two_active_cards(tmp_path: Path) -> tuple[Path, str, str]:
@@ -145,23 +145,30 @@ def test_render_trace_html_csp_sections_no_external_fetches_and_session_state(
     tmp_path: Path,
 ) -> None:
     del tmp_path
-    tg_event = AuditEvent.model_validate(
-        {
-            "timestamp_utc": "2026-12-27T12:00:00Z",
-            "sequence": 1,
-            "kind": "policy_gate",
-            "scenario_id": "guidevault-m2-test",
-            "invocation_id": "inv_html_01",
-            "stage": "Execute",
-            "tool_name": "run_sql",
-            "verdict": "allow",
-            "reason_code": "allowlisted_read_only",
-            "detail": "Read-only tool allowed",
-        }
-    )
+    raw_audit: dict[str, object] = {
+        "timestamp_utc": "2026-12-27T12:00:00Z",
+        "sequence": 1,
+        "kind": "policy_gate",
+        "scenario_id": "guidevault-m2-test",
+        "invocation_id": "inv_html_01",
+        "stage": "Execute",
+        "tool_name": "run_sql",
+        "verdict": "allow",
+        "reason_code": "allowlisted_read_only",
+        "detail": "Read-only tool allowed",
+    }
+    if has_tiergate():
+        from tiergate.adapters.adk import AuditEvent
+
+        audit_payload: dict[str, object] = AuditEvent.model_validate(raw_audit).model_dump(
+            mode="json"
+        )
+    else:
+        audit_payload = raw_audit
+
     trace = _sample_trace(
         invocation_id="inv_html_01",
-        audit_events=(tg_event.model_dump(mode="json"),),
+        audit_events=(audit_payload,),
         session_state_empty=True,
     )
     html_doc = render_trace_html(trace)
@@ -319,6 +326,10 @@ def test_cli_trace_review_writes_paired_inbox_and_html_passing_lint(
     assert report.ok is True, f"Unexpected lint violations: {report.violations}"
 
 
+@pytest.mark.skipif(
+    not (has_google_adk() and has_tiergate()),
+    reason="requires optional extra guidevault[adk] and dev companion tiergate",
+)
 async def test_adk_plugin_persists_trace_and_feeds_trace_review(tmp_path: Path) -> None:
     from collections.abc import AsyncGenerator
     from typing import cast
@@ -332,6 +343,7 @@ async def test_adk_plugin_persists_trace_and_feeds_trace_review(tmp_path: Path) 
     from google.adk.runners import Runner
     from google.adk.sessions import InMemorySessionService
     from google.genai import types
+    from tiergate import Stage
     from tiergate.adapters.adk import TiergateAdkPlugin
     from tiergate.policies import ToolPolicy
 
@@ -410,22 +422,26 @@ def test_trace_store_jsonl_fallback_audit_merge_and_markdown_injection_defense(
         trace.model_dump_json() + "\n",
         encoding="utf-8",
     )
-    tg_event = AuditEvent.model_validate(
-        {
-            "timestamp_utc": "2026-12-27T12:05:00Z",
-            "sequence": 1,
-            "kind": "policy_gate",
-            "scenario_id": "guidevault-m2-jsonl",
-            "invocation_id": "inv_jsonl_01",
-            "stage": "Execute",
-            "tool_name": "run_sql",
-            "verdict": "allow",
-            "reason_code": "allowlisted_read_only",
-            "detail": "Allowed from audit_events.jsonl",
-        }
-    )
+    raw_audit = {
+        "timestamp_utc": "2026-12-27T12:05:00Z",
+        "sequence": 1,
+        "kind": "policy_gate",
+        "scenario_id": "guidevault-m2-jsonl",
+        "invocation_id": "inv_jsonl_01",
+        "stage": "Execute",
+        "tool_name": "run_sql",
+        "verdict": "allow",
+        "reason_code": "allowlisted_read_only",
+        "detail": "Allowed from audit_events.jsonl",
+    }
+    if has_tiergate():
+        from tiergate.adapters.adk import AuditEvent
+
+        audit_jsonl_line = AuditEvent.model_validate(raw_audit).to_jsonl()
+    else:
+        audit_jsonl_line = json.dumps(raw_audit)
     (vault / "state" / "audit_events.jsonl").write_text(
-        tg_event.to_jsonl() + "\n",
+        audit_jsonl_line + "\n",
         encoding="utf-8",
     )
 
@@ -443,6 +459,7 @@ def test_trace_store_jsonl_fallback_audit_merge_and_markdown_injection_defense(
     assert "Allowed from audit_events.jsonl" in result.trace_html_path.read_text(encoding="utf-8")
 
 
+@pytest.mark.skipif(not has_google_adk(), reason="requires optional extra guidevault[adk]")
 async def test_adk_plugin_flags_non_empty_session_state_in_persisted_trace_and_html(
     tmp_path: Path,
 ) -> None:

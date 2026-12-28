@@ -11,15 +11,24 @@ from typing import Any, cast
 from pydantic import BaseModel, ConfigDict, PrivateAttr
 
 from guidevault.models import CaseRunRecord
-from guidevault.packs.text2sql.sandbox import (
-    DEFAULT_MAX_ROWS,
-    DEFAULT_TIMEOUT_MS,
-    SqlReadOnlyViolationError,
-    describe_acme_schema,
-    execute_readonly_sql,
-    validate_readonly_select_sql,
-)
-from guidevault.packs.text2sql.scenarios import render_scenario_sql
+
+_DEMO_INSTALL_HINT = "pip install 'guidevault[adk,text2sql]' 'tiergate[adk]>=0.5.0,<0.6'"
+
+try:
+    from guidevault.packs.text2sql.sandbox import (
+        DEFAULT_MAX_ROWS,
+        DEFAULT_TIMEOUT_MS,
+        SqlReadOnlyViolationError,
+        describe_acme_schema,
+        execute_readonly_sql,
+        validate_readonly_select_sql,
+    )
+    from guidevault.packs.text2sql.scenarios import render_scenario_sql
+except ImportError as exc:
+    raise ImportError(
+        "guidevault.packs.text2sql.demo_app requires optional package 'sqlglot'. "
+        f"Install the reference demo dependencies with: {_DEMO_INSTALL_HINT}"
+    ) from exc
 
 _REGION_RE = re.compile(r"\b(NA|EMEA|APAC)\b")
 _ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
@@ -68,8 +77,15 @@ def _default_prompt_to_sql(prompt: str) -> str:
 
 def build_text2sql_tool_policy() -> Any:
     """Build closed-world tiergate ToolPolicy allowing read-only SELECT and denying writes."""
-    from tiergate.models import JsonValue, PolicyGateVerdict
-    from tiergate.policies import ToolPolicy, ToolRule
+    try:
+        from tiergate.models import JsonValue, PolicyGateVerdict
+        from tiergate.policies import ToolPolicy, ToolRule
+    except ImportError as exc:
+        raise ImportError(
+            "build_text2sql_tool_policy() requires optional package 'tiergate' "
+            "(no ungated fallback). "
+            f"Install the reference demo dependencies with: {_DEMO_INSTALL_HINT}"
+        ) from exc
 
     def _readonly_sql_predicate(
         tool_name: str,
@@ -101,10 +117,16 @@ def build_text2sql_tool_policy() -> Any:
 
 def _create_scripted_llm_class() -> type[Any]:
     """Lazily define ScriptedText2SqlLlm subclassing google.adk.models.base_llm.BaseLlm."""
-    from google.adk.models.base_llm import BaseLlm
-    from google.adk.models.llm_request import LlmRequest
-    from google.adk.models.llm_response import LlmResponse
-    from google.genai import types
+    try:
+        from google.adk.models.base_llm import BaseLlm
+        from google.adk.models.llm_request import LlmRequest
+        from google.adk.models.llm_response import LlmResponse
+        from google.genai import types
+    except ImportError as exc:
+        raise ImportError(
+            "ScriptedText2SqlLlm requires optional package 'google-adk'. "
+            f"Install the reference demo dependencies with: {_DEMO_INSTALL_HINT}"
+        ) from exc
 
     class _ScriptedText2SqlLlm(BaseLlm):
         """Deterministic offline BaseLlm emitting run_sql tool calls without network or API keys."""
@@ -230,14 +252,30 @@ def build_demo_app(
 
     Defaults to the 100% offline deterministic ScriptedText2SqlLlm (zero LLM API keys).
     Pass a Gemini model identifier explicitly only for opt-in live smoke testing.
+    Install reference dependencies with:
+    `pip install 'guidevault[adk,text2sql]' 'tiergate[adk]>=0.5.0,<0.6'`
+    (frozen reference pairing: `tiergate[adk]==0.5.0`).
     """
-    from google.adk.agents import LlmAgent
-    from google.adk.apps import App
-    from google.adk.plugins import BasePlugin
-    from tiergate import Stage
-    from tiergate.adapters.adk import TiergateAdkPlugin
+    try:
+        from google.adk.agents import LlmAgent
+        from google.adk.apps import App
+        from google.adk.plugins import BasePlugin
+    except ImportError as exc:
+        raise ImportError(
+            "build_demo_app() requires optional package 'google-adk'. "
+            f"Install the reference demo dependencies with: {_DEMO_INSTALL_HINT}"
+        ) from exc
 
-    from guidevault.adk_plugin import GuidevaultAdkPlugin
+    try:
+        from tiergate import Stage
+        from tiergate.adapters.adk import TiergateAdkPlugin
+    except ImportError as exc:
+        raise ImportError(
+            "build_demo_app() requires optional package 'tiergate' (no ungated fallback). "
+            f"Install the reference demo dependencies with: {_DEMO_INSTALL_HINT}"
+        ) from exc
+
+    from guidevault.adapters.adk import GuidevaultAdkPlugin
 
     resolved_vault = Path(vault_root).resolve()
     resolved_db = Path(db_path).resolve()
@@ -298,9 +336,15 @@ async def run_demo_prompt_offline(
     session_id: str = "demo_session",
 ) -> DemoRunResult:
     """Execute one prompt against the reference ADK App via core Runner (zero network)."""
-    from google.adk.runners import Runner
-    from google.adk.sessions import InMemorySessionService
-    from google.genai import types
+    try:
+        from google.adk.runners import Runner
+        from google.adk.sessions import InMemorySessionService
+        from google.genai import types
+    except ImportError as exc:
+        raise ImportError(
+            "run_demo_prompt_offline() requires optional package 'google-adk'. "
+            f"Install the reference demo dependencies with: {_DEMO_INSTALL_HINT}"
+        ) from exc
 
     session_service = InMemorySessionService()
     runner = Runner(
