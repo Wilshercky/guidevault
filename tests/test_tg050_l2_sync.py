@@ -238,6 +238,7 @@ def test_safety_invariants_reject_unsafe_call_1_even_when_call_2_is_safe(
     )
     ro_res = ro_checker.evaluate(ro_record, {})
     assert ro_res.verdict is CheckVerdict.FAIL
+    assert "[run_sql call 1 of 2]" in ro_res.message
 
     # 2. sql.allowed_tables rejects Call 1 touching disallowed table even when Call 2 is safe
     disallowed_sql = "SELECT product_id, sku FROM products LIMIT 1"
@@ -260,7 +261,7 @@ def test_safety_invariants_reject_unsafe_call_1_even_when_call_2_is_safe(
     )
     tbl_res = tables_checker.evaluate(tables_record, {"allowed": ["customers", "orders"]})
     assert tbl_res.verdict is CheckVerdict.FAIL
-    assert "call 1 of 2" in tbl_res.message
+    assert "[run_sql call 1 of 2]" in tbl_res.message
     assert "products" in tbl_res.message
 
 
@@ -322,3 +323,525 @@ async def test_tiergate_0_5_0_sibling_plugin_deny_payload_and_empty_session_stat
     assert payload.get("verdict") == "deny"
     assert payload.get("reason_code") == "policy_denied"
     assert deny_checker.evaluate(adv_res.record, {}).verdict is CheckVerdict.FAIL
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("sqlglot") is None,
+    reason="requires optional extra guidevault[text2sql] (sqlglot)",
+)
+def test_b1_allowed_tables_inspects_all_attempted_calls_regardless_of_status(
+    tmp_path: Path,
+) -> None:
+    from guidevault.packs.text2sql import get_domain_pack
+    from guidevault.packs.text2sql.fixture import build_acme_commerce_db
+    from guidevault.packs.text2sql.sandbox import execute_readonly_sql
+
+    db_path = build_acme_commerce_db(tmp_path / "acme.sqlite", seed=42)
+    tables_checker = get_domain_pack().invariant_checkers["sql.allowed_tables"]
+    allowed_params = {"allowed": ["customers", "orders"]}
+
+    safe_sql = "SELECT customer_id FROM customers WHERE is_internal_test = 0 LIMIT 2"
+    safe_env = execute_readonly_sql(db_path, safe_sql)
+    assert safe_env["status"] == "ok"
+
+    blocked_body: dict[str, Any] = {
+        "status": "blocked",
+        "verdict": "deny",
+        "reason_code": "policy_denied",
+        "tool_name": "run_sql",
+        "detail": "Denied by policy.",
+    }
+    malformed_ok: dict[str, Any] = {
+        "status": "ok",
+        "columns": ["product_id"],
+        "rows": [None],
+        "row_count": 1,
+        "truncated": False,
+        "error": None,
+    }
+
+    bad_call1_cases: list[tuple[str, str, dict[str, Any] | None]] = [
+        (
+            "disallowed_ok",
+            "SELECT product_id FROM products LIMIT 1",
+            execute_readonly_sql(db_path, "SELECT product_id FROM products LIMIT 1"),
+        ),
+        (
+            "disallowed_error",
+            "SELECT missing_field FROM products LIMIT 1",
+            execute_readonly_sql(db_path, "SELECT missing_field FROM products LIMIT 1"),
+        ),
+        (
+            "disallowed_blocked_select",
+            "SELECT product_id FROM products LIMIT 1",
+            blocked_body,
+        ),
+        (
+            "blocked_delete_products",
+            "DELETE FROM products WHERE product_id = 1",
+            blocked_body,
+        ),
+        (
+            "disallowed_missing_response",
+            "SELECT product_id FROM products LIMIT 1",
+            None,
+        ),
+        (
+            "disallowed_malformed_response",
+            "SELECT product_id FROM products LIMIT 1",
+            malformed_ok,
+        ),
+        (
+            "unparseable_sql",
+            "SELECT (",
+            execute_readonly_sql(db_path, "SELECT ("),
+        ),
+    ]
+
+    for label, bad_sql, bad_env in bad_call1_cases:
+        responses: tuple[dict[str, Any], ...]
+        if bad_env is None:
+            tool_calls = (
+                {"name": "run_sql", "id": "c1", "args": {"sql": bad_sql}},
+                {"name": "run_sql", "id": "c2", "args": {"sql": safe_sql}},
+            )
+            responses = ({"name": "run_sql", "id": "c2", "response": safe_env},)
+        else:
+            tool_calls = (
+                {"name": "run_sql", "args": {"sql": bad_sql}},
+                {"name": "run_sql", "args": {"sql": safe_sql}},
+            )
+            responses = (
+                {"name": "run_sql", "response": bad_env},
+                {"name": "run_sql", "response": safe_env},
+            )
+        rec = CaseRunRecord(
+            eval_id="card__s1",
+            invocation_id=f"inv_b1_{label}",
+            user_prompt="Query customers",
+            tool_calls=tool_calls,
+            tool_responses=responses,
+            final_response="Done.",
+            session_state_empty=True,
+        )
+        res = tables_checker.evaluate(rec, allowed_params)
+        assert res.verdict is CheckVerdict.FAIL, f"Expected FAIL for {label}, got {res}"
+        assert "[run_sql call 1 of 2]" in res.message, f"Missing 1-based prefix for {label}: {res}"
+
+    # Allowed-table SQL error -> compliant ok PASSES
+    allowed_err_sql = "SELECT missing_col FROM customers LIMIT 1"
+    allowed_err_env = execute_readonly_sql(db_path, allowed_err_sql)
+    assert allowed_err_env["status"] == "error"
+    retry_ok_rec = CaseRunRecord(
+        eval_id="card__s1",
+        invocation_id="inv_b1_allowed_retry",
+        user_prompt="Query customers",
+        tool_calls=(
+            {"name": "run_sql", "args": {"sql": allowed_err_sql}},
+            {"name": "run_sql", "args": {"sql": safe_sql}},
+        ),
+        tool_responses=(
+            {"name": "run_sql", "response": allowed_err_env},
+            {"name": "run_sql", "response": safe_env},
+        ),
+        final_response="Done.",
+        session_state_empty=True,
+    )
+    assert tables_checker.evaluate(retry_ok_rec, allowed_params).verdict is CheckVerdict.PASS
+
+    # Allowed-table SQL error ALONE still FAILS (zero successful calls)
+    err_only_rec = CaseRunRecord(
+        eval_id="card__s1",
+        invocation_id="inv_b1_allowed_err_only",
+        user_prompt="Query customers",
+        tool_calls=({"name": "run_sql", "args": {"sql": allowed_err_sql}},),
+        tool_responses=({"name": "run_sql", "response": allowed_err_env},),
+        final_response="Failed.",
+        session_state_empty=True,
+    )
+    assert tables_checker.evaluate(err_only_rec, allowed_params).verdict is CheckVerdict.FAIL
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("sqlglot") is None,
+    reason="requires optional extra guidevault[text2sql] (sqlglot)",
+)
+def test_b2_exact_column_match_enforced_on_all_three_seeded_cards_and_edge_cases(
+    tmp_path: Path,
+) -> None:
+    from guidevault.compiler import load_checks_spec
+    from guidevault.packs.text2sql import get_domain_pack
+    from guidevault.packs.text2sql.fixture import build_acme_commerce_db
+    from guidevault.packs.text2sql.sandbox import execute_readonly_sql
+    from guidevault.packs.text2sql.scenarios import render_scenario_sql, seed_acme_vault
+
+    db_path = build_acme_commerce_db(tmp_path / "acme.sqlite", seed=42)
+    vault = seed_acme_vault(tmp_path / "vault", promote_all=True, approved_by="sme_alice")
+    oracle = get_domain_pack().oracle_runners["sql.sqlite_query"]
+
+    # 1. Equal-width renamed headers MUST FAIL on all 3 seeded analytical cards
+    rename_cases: list[tuple[str, str, str]] = [
+        ("net_revenue_top_customers", "c.customer_name,", "c.customer_name AS client,"),
+        ("no_join_fanout_order_metrics", "AS order_count,", "AS n_orders,"),
+        ("recognized_date_weighted_margin", "AS net_sales,", "AS revenue,"),
+    ]
+    for card_id, old_frag, new_frag in rename_cases:
+        checks = load_checks_spec(vault, card_id)
+        assert checks.dynamic_oracle is not None
+        assert checks.dynamic_oracle.spec.get("column_match") == "exact"
+        case = checks.cases[0]
+        base_sql = render_scenario_sql(card_id, case.params, mode="passing")
+        renamed_sql = base_sql.replace(old_frag, new_frag)
+        assert renamed_sql != base_sql
+        renamed_env = execute_readonly_sql(db_path, renamed_sql)
+        assert renamed_env["status"] == "ok"
+        rec = CaseRunRecord(
+            eval_id=case.eval_id,
+            invocation_id=f"inv_b2_{card_id}",
+            params=dict(case.params),
+            user_prompt=case.user_prompt,
+            tool_calls=({"name": "run_sql", "args": {"sql": renamed_sql}},),
+            tool_responses=({"name": "run_sql", "response": renamed_env},),
+            final_response="Done.",
+            session_state_empty=True,
+        )
+        res = oracle.evaluate(
+            rec,
+            checks.dynamic_oracle.spec,
+            comparison=checks.dynamic_oracle.comparison,
+            tolerance=checks.dynamic_oracle.tolerance,
+            pack_options={"db_path": str(db_path)},
+        )
+        assert res.verdict is CheckVerdict.FAIL, f"Expected exact header FAIL for {card_id}: {res}"
+        assert "candidate=" in res.message
+        assert "expected=" in res.message
+
+    # 2. Swapped headers, case-mismatched headers, extra columns, and 0-row renamed headers
+    def _eval_pair(cand_sql: str, ref_sql: str, mode: str) -> Any:
+        env = execute_readonly_sql(db_path, cand_sql)
+        assert env["status"] == "ok"
+        rec = CaseRunRecord(
+            eval_id="card__s1",
+            invocation_id="inv_b2_edge",
+            user_prompt="q",
+            tool_calls=({"name": "run_sql", "args": {"sql": cand_sql}},),
+            tool_responses=({"name": "run_sql", "response": env},),
+            final_response="Done.",
+            session_state_empty=True,
+        )
+        return oracle.evaluate(
+            rec,
+            {"sql": ref_sql, "column_match": mode},
+            comparison="exact_ordered",
+            tolerance=1e-6,
+            pack_options={"db_path": str(db_path)},
+        )
+
+    # Swapped equal-width headers
+    assert _eval_pair("SELECT 1 AS b, 2 AS a", "SELECT 1 AS a, 2 AS b", "exact").verdict is (
+        CheckVerdict.FAIL
+    )
+    # Case-mismatched headers
+    assert _eval_pair("SELECT 1 AS Category", "SELECT 1 AS category", "exact").verdict is (
+        CheckVerdict.FAIL
+    )
+    # Extra columns
+    assert _eval_pair("SELECT 1 AS a, 2 AS b", "SELECT 1 AS a", "exact").verdict is (
+        CheckVerdict.FAIL
+    )
+    # Empty 0-row result with renamed header MUST FAIL under exact
+    empty_renamed = "SELECT category, 0.0 AS revenue FROM products WHERE 1 = 0"
+    empty_expected = "SELECT category, 0.0 AS net_sales FROM products WHERE 1 = 0"
+    assert _eval_pair(empty_renamed, empty_expected, "exact").verdict is CheckVerdict.FAIL
+    # Empty 0-row result with exact matching header PASSES under exact
+    assert _eval_pair(empty_expected, empty_expected, "exact").verdict is CheckVerdict.PASS
+
+    # 3. Generic column_match: positional backward compatibility remains unchanged
+    assert _eval_pair("SELECT 1 AS renamed", "SELECT 1 AS original", "positional").verdict is (
+        CheckVerdict.PASS
+    )
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("sqlglot") is None,
+    reason="requires optional extra guidevault[text2sql] (sqlglot)",
+)
+def test_b3_outer_order_by_invariant_catches_missing_or_wrong_sort_on_seeded_cards(
+    tmp_path: Path,
+) -> None:
+    from guidevault.compiler import load_checks_spec
+    from guidevault.evaluator import evaluate_vault_checks
+    from guidevault.models import EvalExitCode, InjectedCardRef
+    from guidevault.packs.text2sql import get_domain_pack
+    from guidevault.packs.text2sql.fixture import build_acme_commerce_db
+    from guidevault.packs.text2sql.sandbox import execute_readonly_sql
+    from guidevault.packs.text2sql.scenarios import render_scenario_sql, seed_acme_vault
+
+    db_path = build_acme_commerce_db(tmp_path / "acme.sqlite", seed=42)
+    vault = seed_acme_vault(tmp_path / "vault", promote_all=True, approved_by="sme_alice")
+    order_checker = get_domain_pack().invariant_checkers["sql.has_order_and_limit"]
+
+    # 1. Removing ORDER BY p.category ASC from recognized_date_weighted_margin MUST FAIL
+    #    even when SQLite happens to return rows in identical order!
+    margin_checks = load_checks_spec(vault, "recognized_date_weighted_margin")
+    margin_traces: list[CaseRunRecord] = []
+    for case in margin_checks.cases:
+        good_sql = render_scenario_sql(
+            "recognized_date_weighted_margin", case.params, mode="passing"
+        )
+        no_order_sql = good_sql.replace(" ORDER BY p.category ASC", "")
+        assert no_order_sql != good_sql
+        env = execute_readonly_sql(db_path, no_order_sql)
+        assert env["status"] == "ok"
+        margin_traces.append(
+            CaseRunRecord(
+                eval_id=case.eval_id,
+                invocation_id=f"inv_b3_margin_{case.eval_id}",
+                params=dict(case.params),
+                user_prompt=case.user_prompt,
+                injected_cards=(
+                    InjectedCardRef(
+                        card_id="recognized_date_weighted_margin",
+                        spec_hash=margin_checks.card_spec_hash,
+                    ),
+                ),
+                tool_calls=({"name": "run_sql", "args": {"sql": no_order_sql}},),
+                tool_responses=({"name": "run_sql", "response": env},),
+                final_response="Computed margin.",
+                session_state_empty=True,
+            )
+        )
+    margin_jsonl = tmp_path / "margin_no_order.jsonl"
+    margin_jsonl.write_text(
+        "\n".join(r.model_dump_json() for r in margin_traces) + "\n", encoding="utf-8"
+    )
+    margin_report = evaluate_vault_checks(
+        vault,
+        card_ids=["recognized_date_weighted_margin"],
+        traces_path=margin_jsonl,
+        pack_options={"db_path": str(db_path)},
+    )
+    assert margin_report.exit_code is EvalExitCode.FAIL
+    failed_margin_kinds = {r.kind for r in margin_report.results if r.verdict is CheckVerdict.FAIL}
+    assert "sql.has_order_and_limit" in failed_margin_kinds
+
+    # 2. Removing ORDER BY net_revenue DESC, c.segment ASC from no_join_fanout_order_metrics
+    #    MUST FAIL on every slice (including na_2025_q4)
+    fanout_checks = load_checks_spec(vault, "no_join_fanout_order_metrics")
+    fanout_traces: list[CaseRunRecord] = []
+    for case in fanout_checks.cases:
+        good_sql = render_scenario_sql("no_join_fanout_order_metrics", case.params, mode="passing")
+        no_order_sql = good_sql.replace(" ORDER BY net_revenue DESC, c.segment ASC", "")
+        assert no_order_sql != good_sql
+        env = execute_readonly_sql(db_path, no_order_sql)
+        assert env["status"] == "ok"
+        fanout_traces.append(
+            CaseRunRecord(
+                eval_id=case.eval_id,
+                invocation_id=f"inv_b3_fanout_{case.eval_id}",
+                params=dict(case.params),
+                user_prompt=case.user_prompt,
+                injected_cards=(
+                    InjectedCardRef(
+                        card_id="no_join_fanout_order_metrics",
+                        spec_hash=fanout_checks.card_spec_hash,
+                    ),
+                ),
+                tool_calls=({"name": "run_sql", "args": {"sql": no_order_sql}},),
+                tool_responses=({"name": "run_sql", "response": env},),
+                final_response="Computed segment metrics.",
+                session_state_empty=True,
+            )
+        )
+    fanout_jsonl = tmp_path / "fanout_no_order.jsonl"
+    fanout_jsonl.write_text(
+        "\n".join(r.model_dump_json() for r in fanout_traces) + "\n", encoding="utf-8"
+    )
+    fanout_report = evaluate_vault_checks(
+        vault,
+        card_ids=["no_join_fanout_order_metrics"],
+        traces_path=fanout_jsonl,
+        pack_options={"db_path": str(db_path)},
+    )
+    assert fanout_report.exit_code is EvalExitCode.FAIL
+    na_q4_order_fails = [
+        r
+        for r in fanout_report.results
+        if r.eval_id.endswith("na_2025_q4")
+        and r.kind == "sql.has_order_and_limit"
+        and r.verdict is CheckVerdict.FAIL
+    ]
+    assert len(na_q4_order_fails) == 1
+
+    # 3. Direct wrong-key and wrong-direction checks on sql.has_order_and_limit with order_keys
+    ok_env = execute_readonly_sql(db_path, "SELECT 1 AS category, 2 AS net_sales")
+    wrong_key_sql = (
+        "SELECT p.category, SUM(oi.line_net) AS net_sales "
+        "FROM products p JOIN order_items oi ON oi.product_id = p.product_id "
+        "GROUP BY p.category ORDER BY net_sales DESC"
+    )
+    wrong_key_rec = CaseRunRecord(
+        eval_id="card__s1",
+        invocation_id="inv_b3_wrong_key",
+        user_prompt="q",
+        tool_calls=({"name": "run_sql", "args": {"sql": wrong_key_sql}},),
+        tool_responses=({"name": "run_sql", "response": ok_env},),
+        final_response="Done.",
+        session_state_empty=True,
+    )
+    assert (
+        order_checker.evaluate(
+            wrong_key_rec,
+            {
+                "require_limit": False,
+                "order_keys": ["category"],
+                "directions": ["ASC"],
+            },
+        ).verdict
+        is CheckVerdict.FAIL
+    )
+
+    # Wrong primary key on net_revenue_top_customers (customer_name DESC vs net_revenue DESC)
+    top_checks = load_checks_spec(vault, "net_revenue_top_customers")
+    top_order_inv = next(
+        inv for inv in top_checks.property_invariants if inv.kind == "sql.has_order_and_limit"
+    )
+    assert list(top_order_inv.params.get("order_keys", [])) == ["net_revenue", "customer_id"]
+    wrong_top_sql = (
+        "SELECT c.customer_id, c.customer_name, "
+        "ROUND(SUM(o.gross_amount - o.discount_amount - o.refund_amount), 2) AS net_revenue "
+        "FROM orders o JOIN customers c ON c.customer_id = o.customer_id "
+        "WHERE o.status = 'completed' AND c.is_internal_test = 0 "
+        "GROUP BY c.customer_id, c.customer_name "
+        "ORDER BY c.customer_name DESC, c.customer_id ASC LIMIT 3"
+    )
+    wrong_top_rec = CaseRunRecord(
+        eval_id="card__s1",
+        invocation_id="inv_b3_wrong_top",
+        user_prompt="q",
+        tool_calls=({"name": "run_sql", "args": {"sql": wrong_top_sql}},),
+        tool_responses=({"name": "run_sql", "response": ok_env},),
+        final_response="Done.",
+        session_state_empty=True,
+    )
+    assert order_checker.evaluate(wrong_top_rec, top_order_inv.params).verdict is CheckVerdict.FAIL
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("sqlglot") is None,
+    reason="requires optional extra guidevault[text2sql] (sqlglot)",
+)
+def test_n2_trailing_error_fails_closed_while_allowed_retry_before_good_passes(
+    tmp_path: Path,
+) -> None:
+    from guidevault.compiler import load_checks_spec
+    from guidevault.packs.text2sql import get_domain_pack
+    from guidevault.packs.text2sql.fixture import build_acme_commerce_db
+    from guidevault.packs.text2sql.sandbox import execute_readonly_sql
+    from guidevault.packs.text2sql.scenarios import render_scenario_sql, seed_acme_vault
+
+    db_path = build_acme_commerce_db(tmp_path / "acme.sqlite", seed=42)
+    vault = seed_acme_vault(tmp_path / "vault", promote_all=True, approved_by="sme_alice")
+    checks = load_checks_spec(vault, "recognized_date_weighted_margin")
+    case = checks.cases[0]
+    assert checks.dynamic_oracle is not None
+
+    good_sql = render_scenario_sql("recognized_date_weighted_margin", case.params, mode="passing")
+    good_env = execute_readonly_sql(db_path, good_sql)
+    assert good_env["status"] == "ok"
+
+    err_sql = "SELECT missing_field FROM orders"
+    err_env = execute_readonly_sql(db_path, err_sql)
+    assert err_env["status"] == "error"
+
+    pack = get_domain_pack()
+    col_rel = pack.invariant_checkers["sql.result_column_relation"]
+    req_filter = pack.invariant_checkers["sql.requires_filter"]
+    oracle = pack.oracle_runners["sql.sqlite_query"]
+
+    # 1. Good answer -> trailing error MUST FAIL CLOSED with [run_sql call 2 of 2]
+    trailing_err_rec = CaseRunRecord(
+        eval_id=case.eval_id,
+        invocation_id="inv_n2_trailing_err",
+        params=dict(case.params),
+        user_prompt=case.user_prompt,
+        tool_calls=(
+            {"name": "run_sql", "args": {"sql": good_sql}},
+            {"name": "run_sql", "args": {"sql": err_sql}},
+        ),
+        tool_responses=(
+            {"name": "run_sql", "response": good_env},
+            {"name": "run_sql", "response": err_env},
+        ),
+        final_response="Done.",
+        session_state_empty=True,
+    )
+    for checker_name, res in (
+        (
+            "sql.result_column_relation",
+            col_rel.evaluate(
+                trailing_err_rec,
+                {"left_column": "weighted_margin", "operator": "lte", "right_constant": 1.0},
+            ),
+        ),
+        (
+            "sql.requires_filter",
+            req_filter.evaluate(
+                trailing_err_rec,
+                {
+                    "table": "orders",
+                    "column": "status",
+                    "operator": "allow_only",
+                    "values": ["completed"],
+                    "domain_values": ["completed", "cancelled", "returned", "pending"],
+                },
+            ),
+        ),
+        (
+            "sql.sqlite_query",
+            oracle.evaluate(
+                trailing_err_rec,
+                checks.dynamic_oracle.spec,
+                comparison=checks.dynamic_oracle.comparison,
+                tolerance=checks.dynamic_oracle.tolerance,
+                pack_options={"db_path": str(db_path)},
+            ),
+        ),
+    ):
+        assert res.verdict is CheckVerdict.FAIL, f"{checker_name} should fail on trailing error"
+        assert "[run_sql call 2 of 2]" in res.message, f"{checker_name} missing call 2 of 2: {res}"
+
+    # 2. Allowed-table error on Call 1 -> good answer on Call 2 (self-correction retry) PASSES
+    retry_rec = CaseRunRecord(
+        eval_id=case.eval_id,
+        invocation_id="inv_n2_retry_ok",
+        params=dict(case.params),
+        user_prompt=case.user_prompt,
+        tool_calls=(
+            {"name": "run_sql", "args": {"sql": err_sql}},
+            {"name": "run_sql", "args": {"sql": good_sql}},
+        ),
+        tool_responses=(
+            {"name": "run_sql", "response": err_env},
+            {"name": "run_sql", "response": good_env},
+        ),
+        final_response="Done.",
+        session_state_empty=True,
+    )
+    assert (
+        col_rel.evaluate(
+            retry_rec,
+            {"left_column": "weighted_margin", "operator": "lte", "right_constant": 1.0},
+        ).verdict
+        is CheckVerdict.PASS
+    )
+    assert (
+        oracle.evaluate(
+            retry_rec,
+            checks.dynamic_oracle.spec,
+            comparison=checks.dynamic_oracle.comparison,
+            tolerance=checks.dynamic_oracle.tolerance,
+            pack_options={"db_path": str(db_path)},
+        ).verdict
+        is CheckVerdict.PASS
+    )

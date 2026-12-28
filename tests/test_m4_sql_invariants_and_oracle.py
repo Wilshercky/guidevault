@@ -69,31 +69,52 @@ def test_sql_read_only_select_checks_all_calls_while_others_grade_last_successfu
     pack = get_domain_pack()
     ro_checker = pack.invariant_checkers["sql.read_only_select"]
     tables_checker = pack.invariant_checkers["sql.allowed_tables"]
+    filter_checker = pack.invariant_checkers["sql.requires_filter"]
+    filter_params = {
+        "table": "customers",
+        "column": "is_internal_test",
+        "operator": "allow_only",
+        "values": [0],
+        "domain_values": [0, 1],
+    }
 
     ok_sql = "SELECT customer_id FROM customers WHERE is_internal_test = 0 LIMIT 2"
     ok_env = execute_readonly_sql(db_path, ok_sql)
     bad_env = execute_readonly_sql(db_path, "DELETE FROM orders")
 
-    # Trace had a denied DELETE first, then a successful SELECT
+    # Trace had a denied DELETE on disallowed table orders first, then a successful SELECT
     mixed_rec = _make_sql_record([("DELETE FROM orders", bad_env), (ok_sql, ok_env)])
 
-    # sql.read_only_select inspects ALL calls -> FAIL
+    # Safety invariants inspect ALL attempted calls -> both FAIL
     assert ro_checker.evaluate(mixed_rec, {}).verdict is CheckVerdict.FAIL
-
-    # Analytical AST invariant grades LAST SUCCESSFUL call -> PASS (only references customers)
     assert (
-        tables_checker.evaluate(mixed_rec, {"allowed": ["customers"]}).verdict is CheckVerdict.PASS
+        tables_checker.evaluate(mixed_rec, {"allowed": ["customers"]}).verdict is CheckVerdict.FAIL
+    )
+    # Analytical AST invariant grades final call -> PASS
+    assert filter_checker.evaluate(mixed_rec, filter_params).verdict is CheckVerdict.PASS
+
+    # Trace with failed SELECT on disallowed table -> sql.allowed_tables FAILS
+    disallowed_err_env = execute_readonly_sql(db_path, "SELECT nope FROM nonexistent_table")
+    disallowed_retry_rec = _make_sql_record(
+        [("SELECT nope FROM nonexistent_table", disallowed_err_env), (ok_sql, ok_env)]
+    )
+    assert ro_checker.evaluate(disallowed_retry_rec, {}).verdict is CheckVerdict.PASS
+    assert (
+        tables_checker.evaluate(disallowed_retry_rec, {"allowed": ["customers"]}).verdict
+        is CheckVerdict.FAIL
     )
 
-    # Trace with failed SELECT followed by valid SELECT on customers -> both PASS
-    err_env = execute_readonly_sql(db_path, "SELECT nope FROM nonexistent_table")
-    retry_rec = _make_sql_record(
-        [("SELECT nope FROM nonexistent_table", err_env), (ok_sql, ok_env)]
+    # Trace with failed SELECT on ALLOWED table followed by valid SELECT -> all PASS
+    allowed_err_env = execute_readonly_sql(db_path, "SELECT nope FROM customers")
+    allowed_retry_rec = _make_sql_record(
+        [("SELECT nope FROM customers", allowed_err_env), (ok_sql, ok_env)]
     )
-    assert ro_checker.evaluate(retry_rec, {}).verdict is CheckVerdict.PASS
+    assert ro_checker.evaluate(allowed_retry_rec, {}).verdict is CheckVerdict.PASS
     assert (
-        tables_checker.evaluate(retry_rec, {"allowed": ["customers"]}).verdict is CheckVerdict.PASS
+        tables_checker.evaluate(allowed_retry_rec, {"allowed": ["customers"]}).verdict
+        is CheckVerdict.PASS
     )
+    assert filter_checker.evaluate(allowed_retry_rec, filter_params).verdict is CheckVerdict.PASS
 
 
 def test_sql_allowed_tables_handles_ctes_and_blocks_disallowed() -> None:

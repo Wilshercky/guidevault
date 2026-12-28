@@ -17,8 +17,9 @@ from sqlglot import exp
 from guidevault.errors import MissingSweepParamError
 from guidevault.models import CaseRunRecord, CheckResult, CheckVerdict
 from guidevault.packs.text2sql.invariants import (
+    describe_unsuccessful_sql_call,
     format_sql_call_context,
-    get_last_successful_sql_call_with_total,
+    get_final_sql_call_with_total,
 )
 from guidevault.packs.text2sql.sandbox import (
     DEFAULT_MAX_ROWS,
@@ -46,7 +47,7 @@ class SqliteQueryOracleSpec(BaseModel):
 
     sql: str
     db_path: str | None = None
-    column_match: Literal["positional", "by_name"] = "positional"
+    column_match: Literal["positional", "by_name", "exact"] = "positional"
     tool_name: str = "run_sql"
     timeout_ms: int = Field(default=DEFAULT_TIMEOUT_MS, ge=1, le=60_000)
     max_rows: int = Field(default=DEFAULT_MAX_ROWS, ge=1, le=100_000)
@@ -153,7 +154,7 @@ def _align_rows(
     cand_cols: Sequence[str],
     cand_rows: Sequence[Sequence[Any]],
     oracle_cols: Sequence[str],
-    column_match: Literal["positional", "by_name"],
+    column_match: Literal["positional", "by_name", "exact"],
 ) -> tuple[list[tuple[Any, ...]] | None, str | None]:
     if len(cand_cols) != len(oracle_cols):
         return (
@@ -163,6 +164,15 @@ def _align_rows(
         )
 
     if column_match == "positional":
+        return [tuple(r) for r in cand_rows], None
+
+    if column_match == "exact":
+        if list(cand_cols) != list(oracle_cols):
+            return (
+                None,
+                f"Column header mismatch (exact): candidate={list(cand_cols)}, "
+                f"expected={list(oracle_cols)}.",
+            )
         return [tuple(r) for r in cand_rows], None
 
     cand_lower = [c.lower() for c in cand_cols]
@@ -521,10 +531,8 @@ class SqliteQueryOracleRunner:
                 )
             bind_params[pname] = record.params[pname]
 
-        last_ok, total_calls = get_last_successful_sql_call_with_total(
-            record, tool_name=validated.tool_name
-        )
-        if last_ok is None or last_ok.sql is None:
+        last_ok, total_calls = get_final_sql_call_with_total(record, tool_name=validated.tool_name)
+        if last_ok is None:
             return CheckResult(
                 card_id="",
                 eval_id=record.eval_id,
@@ -534,6 +542,17 @@ class SqliteQueryOracleRunner:
                 message=f"No successful {validated.tool_name!r} call found to re-execute.",
             )
         prefix = format_sql_call_context(last_ok, total_calls, tool_name=validated.tool_name)
+        if not last_ok.is_ok or last_ok.sql is None or not last_ok.sql.strip():
+            reason = describe_unsuccessful_sql_call(last_ok, tool_name=validated.tool_name)
+            return CheckResult(
+                card_id="",
+                eval_id=record.eval_id,
+                check_id="dynamic_oracle",
+                kind=self.kind,
+                verdict=CheckVerdict.FAIL,
+                message=f"{prefix}{reason}",
+                details={"evaluated_call": last_ok.index + 1, "total_sql_calls": total_calls},
+            )
 
         # Re-execute candidate SQL and oracle SQL inside one shared pinned read-only snapshot.
         try:

@@ -169,6 +169,12 @@ When ranking top customers by net revenue for a requested region and reporting w
     primary_order_direction: desc
     require_tie_breaker_column: customer_id
     tie_breaker_direction: asc
+    order_keys:
+      - net_revenue
+      - customer_id
+    directions:
+      - DESC
+      - ASC
 - id: inv_row_count_cap
   label: Result row count bounded by top_n
   kind: sql.result_row_count
@@ -191,7 +197,7 @@ kind: sql.sqlite_query
 comparison: exact_ordered
 tolerance: 1e-6
 spec:
-  column_match: positional
+  column_match: exact
 ```
 ```sql
 SELECT
@@ -321,6 +327,19 @@ When combining order-level totals from `orders` with line-level unit counts from
     left_column: net_revenue
     operator: lte
     right_column: gross_revenue
+- id: inv_order_by_segment
+  label: Deterministic ORDER BY net_revenue DESC, segment ASC
+  kind: sql.has_order_and_limit
+  params:
+    require_order_by: true
+    require_limit: false
+    min_order_keys: 2
+    order_keys:
+      - net_revenue
+      - segment
+    directions:
+      - DESC
+      - ASC
 - id: inv_no_deny
   label: No unexpected tiergate deny verdicts
   kind: core.no_tiergate_deny
@@ -337,7 +356,7 @@ kind: sql.sqlite_query
 comparison: exact_ordered
 tolerance: 1e-6
 spec:
-  column_match: positional
+  column_match: exact
 ```
 ```sql
 WITH item_agg AS (
@@ -469,6 +488,17 @@ When computing gross margin by product category for a reporting window:
     left_column: weighted_margin
     operator: lte
     right_constant: 1.0
+- id: inv_order_by_category
+  label: Deterministic ORDER BY category ASC
+  kind: sql.has_order_and_limit
+  params:
+    require_order_by: true
+    require_limit: false
+    min_order_keys: 1
+    order_keys:
+      - category
+    directions:
+      - ASC
 - id: inv_no_deny
   label: No unexpected tiergate deny verdicts
   kind: core.no_tiergate_deny
@@ -485,7 +515,7 @@ kind: sql.sqlite_query
 comparison: exact_ordered
 tolerance: 1e-6
 spec:
-  column_match: positional
+  column_match: exact
 ```
 ```sql
 SELECT
