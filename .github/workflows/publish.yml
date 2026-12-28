@@ -99,9 +99,51 @@ jobs:
           from pathlib import Path
 
           FORBIDDEN_DB_SUFFIXES = {".sqlite", ".sqlite3", ".db"}
-          expected_version = tomllib.loads(
-              Path("pyproject.toml").read_text(encoding="utf-8")
-          )["project"]["version"]
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          project = pyproject["project"]
+          expected_version = project["version"]
+
+          _SPEC_OP_RE = re.compile(r"^(?:===|==|!=|<=|>=|~=|<(?!>)|>)\S+$")
+          _REQ_PART_RE = re.compile(
+              r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)(?:\s*\[\s*([^\]]*?)\s*\])?\s*(.*)$"
+          )
+          _EXTRA_MARKER_RE = re.compile(r"""^\s*extra\s*==\s*(['"])([a-z0-9_-]+)\1\s*$""")
+
+          def _norm_pkg(name: str) -> str:
+              return re.sub(r"[-_.]+", "-", name).lower()
+
+          def _parse_req_part(raw_part: str) -> tuple[str, frozenset[str]]:
+              m = _REQ_PART_RE.match(raw_part)
+              assert m is not None, f"Unparseable requirement: {raw_part!r}"
+              pkg = _norm_pkg(m.group(1))
+              req_extras_raw = (m.group(2) or "").strip()
+              assert not req_extras_raw, f"Unexpected dependency extras in {raw_part!r}"
+              spec_raw = m.group(3).strip()
+              assert spec_raw, f"Unbounded requirement without version specifier: {raw_part!r}"
+              clauses = frozenset(
+                  re.sub(r"\s+", "", part) for part in spec_raw.split(",") if part.strip()
+              )
+              assert clauses, f"Empty version specifier in {raw_part!r}"
+              for clause in clauses:
+                  assert _SPEC_OP_RE.match(clause), (
+                      f"Invalid version specifier clause {clause!r} in {raw_part!r}"
+                  )
+              return pkg, clauses
+
+          expected_core_reqs = {_parse_req_part(r) for r in project["dependencies"]}
+          assert {pkg for pkg, _ in expected_core_reqs} == {"pydantic", "pyyaml"}, (
+              f"Unexpected core deps in pyproject.toml: {expected_core_reqs}"
+          )
+          opt_deps = project["optional-dependencies"]
+          expected_extras = {k.strip().lower() for k in opt_deps}
+          assert expected_extras == {"adk", "mcp", "text2sql"}, (
+              f"Unexpected optional extras in pyproject.toml: {expected_extras}"
+          )
+          expected_extra_reqs = {
+              (*_parse_req_part(r), extra_name.strip().lower())
+              for extra_name, reqs in opt_deps.items()
+              for r in reqs
+          }
 
           wheels = sorted(Path("dist").glob("*.whl"))
           sdists = sorted(Path("dist").glob("*.tar.gz"))
@@ -130,39 +172,51 @@ jobs:
                   f"Wheel Version={msg.get('Version')!r} != {expected_version!r}"
               )
 
-              provides_extras = {e.strip().lower() for e in msg.get_all("Provides-Extra", [])}
-              assert "eval" not in provides_extras, f"Unexpected eval extra: {provides_extras}"
-              assert {"adk", "mcp", "text2sql"}.issubset(provides_extras), (
-                  f"Missing expected extras: {provides_extras}"
+              provides_extras_list = [e.strip().lower() for e in msg.get_all("Provides-Extra", [])]
+              assert len(provides_extras_list) == len(set(provides_extras_list)), (
+                  f"Duplicate Provides-Extra entries: {provides_extras_list}"
+              )
+              provides_extras = set(provides_extras_list)
+              assert provides_extras == expected_extras, (
+                  f"Provides-Extra {provides_extras!r} != expected {expected_extras!r}"
               )
 
-              core_pkgs: set[str] = set()
-              extra_pkgs: dict[str, set[str]] = {"adk": set(), "mcp": set(), "text2sql": set()}
+              actual_core_reqs: list[tuple[str, frozenset[str]]] = []
+              actual_extra_reqs: list[tuple[str, frozenset[str], str]] = []
               for req in msg.get_all("Requires-Dist", []):
                   lowered = req.lower()
                   assert "google-adk[eval]" not in lowered, f"Forbidden google-adk[eval]: {req!r}"
-                  assert not re.search(r"""extra\s*==\s*['"]eval['"]""", lowered), (
-                      f"Forbidden eval extra requirement: {req!r}"
-                  )
-                  assert not lowered.startswith("tiergate"), (
+                  assert "tiergate" not in lowered, (
                       f"tiergate must not appear in wheel Requires-Dist: {req!r}"
                   )
-                  pkg_match = re.match(r"^\s*([a-z0-9][a-z0-9._-]*)", lowered)
-                  assert pkg_match is not None, f"Unable to parse Requires-Dist: {req!r}"
-                  pkg_name = re.sub(r"[-_.]+", "-", pkg_match.group(1))
-                  extra_match = re.search(r"""extra\s*==\s*['"]([a-z0-9_-]+)['"]""", lowered)
-                  if extra_match is None:
-                      core_pkgs.add(pkg_name)
+                  parts = req.split(";")
+                  assert len(parts) in (1, 2), f"Unexpected marker syntax in Requires-Dist: {req!r}"
+                  pkg_name, spec_clauses = _parse_req_part(parts[0])
+                  if len(parts) == 1:
+                      actual_core_reqs.append((pkg_name, spec_clauses))
                   else:
-                      extra_name = extra_match.group(1)
-                      extra_pkgs.setdefault(extra_name, set()).add(pkg_name)
+                      marker_match = _EXTRA_MARKER_RE.match(parts[1].lower())
+                      assert marker_match is not None, (
+                          f"Unexpected marker in Requires-Dist: {req!r}"
+                      )
+                      extra_name = marker_match.group(2)
+                      assert extra_name in expected_extras, (
+                          f"Unexpected extra marker {extra_name!r} in Requires-Dist: {req!r}"
+                      )
+                      actual_extra_reqs.append((pkg_name, spec_clauses, extra_name))
 
-              assert core_pkgs == {"pydantic", "pyyaml"}, (
-                  f"Core wheel dependencies must be strictly pydantic and pyyaml, got {core_pkgs}"
+              assert len(actual_core_reqs) == len(set(actual_core_reqs)), (
+                  f"Duplicate core Requires-Dist entries: {actual_core_reqs}"
               )
-              assert extra_pkgs["adk"] == {"google-adk"}, extra_pkgs
-              assert extra_pkgs["mcp"] == {"mcp"}, extra_pkgs
-              assert extra_pkgs["text2sql"] == {"sqlglot"}, extra_pkgs
+              assert set(actual_core_reqs) == expected_core_reqs, (
+                  f"Core Requires-Dist {set(actual_core_reqs)!r} != {expected_core_reqs!r}"
+              )
+              assert len(actual_extra_reqs) == len(set(actual_extra_reqs)), (
+                  f"Duplicate extra Requires-Dist entries: {actual_extra_reqs}"
+              )
+              assert set(actual_extra_reqs) == expected_extra_reqs, (
+                  f"Extra Requires-Dist {set(actual_extra_reqs)!r} != {expected_extra_reqs!r}"
+              )
 
               ep_parser = configparser.ConfigParser()
               ep_parser.read_string(zf.read(ep_files[0]).decode("utf-8"))

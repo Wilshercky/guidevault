@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import re
+import shutil
 import subprocess
 import sys
+import tarfile
 import tomllib
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -328,6 +333,264 @@ def test_demo_app_missing_tiergate_and_google_adk_raise_actionable_import_errors
     )
     proc_adk = _run_python(code_no_adk)
     assert proc_adk.returncode == 0, proc_adk.stderr
+
+
+@pytest.mark.skipif(
+    not (has_sqlglot() and has_google_adk() and has_tiergate()),
+    reason="requires guidevault[adk,text2sql] + tiergate[adk]",
+)
+def test_n1_adk_plugin_shim_delegates_buffer_constants_dynamically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import guidevault.adapters.adk as adk_adapter
+    import guidevault.adk_plugin as adk_shim
+
+    monkeypatch.setattr(adk_adapter, "DEFAULT_MAX_INVOCATIONS", 7)
+    monkeypatch.setattr(adk_adapter, "DEFAULT_MAX_EVENTS_PER_INVOCATION", 8)
+
+    assert adk_shim.DEFAULT_MAX_INVOCATIONS == 7
+    assert adk_shim.DEFAULT_MAX_EVENTS_PER_INVOCATION == 8
+
+
+def test_n1_adk_plugin_shim_constants_raise_actionable_import_error_without_adk() -> None:
+    code = (
+        _blocker_snippet(("google", "google.adk", "google.genai"))
+        + "import guidevault.adk_plugin as shim\n"
+        + "for attr in ('DEFAULT_MAX_INVOCATIONS', 'DEFAULT_MAX_EVENTS_PER_INVOCATION'):\n"
+        + "    try:\n"
+        + "        getattr(shim, attr)\n"
+        + "    except ImportError as exc:\n"
+        + "        assert \"pip install 'guidevault[adk]'\" in str(exc), f'{attr}: {exc}'\n"
+        + "    else:\n"
+        + "        raise AssertionError(f'{attr}: expected ImportError without google-adk')\n"
+    )
+    proc = _run_python(code)
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.skipif(
+    not (has_sqlglot() and has_google_adk() and has_tiergate()),
+    reason="requires guidevault[adk,text2sql] + tiergate[adk]",
+)
+def test_b3_demo_app_installed_wheel_positive_path(tmp_path: Path) -> None:
+    uv_bin = shutil.which("uv")
+    assert uv_bin is not None, "uv executable is required for installed-wheel test"
+
+    lock_data = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
+    tiergate_ver = next(
+        pkg["version"] for pkg in lock_data["package"] if pkg.get("name") == "tiergate"
+    )
+
+    offline_env = {
+        **os.environ,
+        "GEMINI_API_KEY": "",
+        "UV_OFFLINE": "1",
+        "PIP_NO_INDEX": "1",
+    }
+    wheel_dir = tmp_path / "wheel_dist"
+    wheel_dir.mkdir()
+    build_proc = subprocess.run(  # noqa: S603
+        [uv_bin, "build", "--wheel", "--offline", "--out-dir", str(wheel_dir)],
+        cwd=REPO_ROOT,
+        env=offline_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert build_proc.returncode == 0, build_proc.stderr
+    wheels = sorted(wheel_dir.glob("*.whl"))
+    assert len(wheels) == 1, wheels
+    wheel_path = wheels[0]
+
+    venv_dir = tmp_path / "paired_venv"
+    venv_proc = subprocess.run(  # noqa: S603
+        [uv_bin, "venv", "--offline", "--python", "3.12", str(venv_dir)],
+        env=offline_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert venv_proc.returncode == 0, venv_proc.stderr
+
+    venv_python = venv_dir / "bin" / "python"
+    install_proc = subprocess.run(  # noqa: S603
+        [
+            uv_bin,
+            "pip",
+            "install",
+            "--offline",
+            "--python",
+            str(venv_python),
+            f"{wheel_path}[adk,text2sql]",
+            f"tiergate[adk]=={tiergate_ver}",
+        ],
+        env=offline_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert install_proc.returncode == 0, install_proc.stderr
+
+    smoke_code = (
+        "import asyncio, socket, tempfile\n"
+        "from pathlib import Path\n"
+        "def _block(*args, **kwargs):\n"
+        "    raise RuntimeError('Outbound sockets blocked in wheel smoke')\n"
+        "socket.socket.connect = _block\n"
+        "socket.create_connection = _block\n"
+        "import guidevault\n"
+        "gv_file = Path(guidevault.__file__).resolve()\n"
+        "assert 'site-packages' in gv_file.parts, str(gv_file)\n"
+        f"assert not gv_file.is_relative_to(Path({str(REPO_ROOT / 'src')!r}).resolve()), gv_file\n"
+        "from guidevault.packs.text2sql.demo_app import build_demo_app, run_demo_prompt_offline\n"
+        "from guidevault.packs.text2sql.fixture import build_acme_commerce_db\n"
+        "from guidevault.packs.text2sql.scenarios import seed_acme_vault\n"
+        "async def _main():\n"
+        "    with tempfile.TemporaryDirectory() as td:\n"
+        "        root = Path(td)\n"
+        "        db_path = build_acme_commerce_db(root / 'acme.sqlite', seed=42)\n"
+        "        vault = seed_acme_vault(\n"
+        "            root / 'vault', promote_all=True, approved_by='sme_alice'\n"
+        "        )\n"
+        "        bundle = build_demo_app(vault, db_path)\n"
+        "        res = await run_demo_prompt_offline(\n"
+        "            bundle,\n"
+        "            prompt=(\n"
+        "                'List the top 3 customers by net revenue in EMEA for 2026-Q1 '\n"
+        "                '(2026-01-01 to 2026-04-01).'\n"
+        "            ),\n"
+        "        )\n"
+        "        assert res.session_state == {}, res.session_state\n"
+        "        tool_names = [c.get('name') for c in res.record.tool_calls]\n"
+        "        assert tool_names == ['run_sql'], tool_names\n"
+        "        cards = sorted(ref.card_id for ref in res.record.injected_cards)\n"
+        "        expected_cards = [\n"
+        "            'net_revenue_top_customers',\n"
+        "            'no_join_fanout_order_metrics',\n"
+        "            'recognized_date_weighted_margin',\n"
+        "        ]\n"
+        "        assert cards == expected_cards, cards\n"
+        "asyncio.run(_main())\n"
+    )
+    smoke_proc = subprocess.run(  # noqa: S603
+        [str(venv_python), "-I", "-c", smoke_code],
+        env=offline_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert smoke_proc.returncode == 0, smoke_proc.stderr
+    assert not (REPO_ROOT / "dist").exists()
+
+
+def _extract_publish_metadata_script() -> str:
+    wf_text = (REPO_ROOT / ".github" / "workflows" / "publish.yml").read_text(encoding="utf-8")
+    match = re.search(
+        r"Inspect built wheel and sdist metadata and contents\s*\n"
+        r"\s*run:\s*\|\s*\n"
+        r"\s*uv run --no-project python - <<'PY'\s*\n"
+        r"(.*?)\n\s*PY\b",
+        wf_text,
+        re.DOTALL,
+    )
+    assert match is not None, "Unable to locate metadata check snippet in publish.yml"
+    lines = match.group(1).splitlines()
+    return "\n".join(line[10:] if line.startswith(" " * 10) else line for line in lines) + "\n"
+
+
+def _make_synthetic_dists(work_dir: Path, metadata_text: str) -> None:
+    dist_dir = work_dir / "dist"
+    dist_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(REPO_ROOT / "pyproject.toml", work_dir / "pyproject.toml")
+
+    whl_path = dist_dir / "guidevault-0.1.1-py3-none-any.whl"
+    with zipfile.ZipFile(whl_path, "w") as zf:
+        zf.writestr("guidevault/__init__.py", '__version__ = "0.1.1"\n')
+        zf.writestr("guidevault/py.typed", "")
+        zf.writestr("guidevault-0.1.1.dist-info/METADATA", metadata_text)
+        zf.writestr("guidevault-0.1.1.dist-info/licenses/LICENSE", "Apache-2.0\n")
+        zf.writestr(
+            "guidevault-0.1.1.dist-info/entry_points.txt",
+            "[console_scripts]\n"
+            "guidevault = guidevault.cli:main\n\n"
+            "[guidevault.domain_packs]\n"
+            "text2sql = guidevault.packs.text2sql:get_domain_pack\n",
+        )
+
+    sdist_path = dist_dir / "guidevault-0.1.1.tar.gz"
+    with tarfile.open(sdist_path, "w:gz") as tf:
+        for member_name in ("PKG-INFO", "LICENSE", "README.md", "pyproject.toml"):
+            src_file = work_dir / f"_tmp_{member_name}"
+            src_file.write_text("ok\n", encoding="utf-8")
+            tf.add(src_file, arcname=f"guidevault-0.1.1/{member_name}")
+            src_file.unlink()
+
+
+def test_n2_publish_metadata_gate_rejects_extra_marker_and_unbounded_requirement(
+    tmp_path: Path,
+) -> None:
+    script = _extract_publish_metadata_script()
+    valid_meta = (
+        "Metadata-Version: 2.4\n"
+        "Name: guidevault\n"
+        "Version: 0.1.1\n"
+        "Requires-Dist: pydantic<3,>=2.12\n"
+        "Requires-Dist: pyyaml<7,>=6.0.2\n"
+        "Provides-Extra: adk\n"
+        "Requires-Dist: google-adk<3,>=2.17; extra == 'adk'\n"
+        "Provides-Extra: mcp\n"
+        "Requires-Dist: mcp<3,>=1.25; extra == 'mcp'\n"
+        "Provides-Extra: text2sql\n"
+        "Requires-Dist: sqlglot>=25.0; extra == 'text2sql'\n"
+    )
+
+    # 1. Valid exact metadata passes
+    ok_dir = tmp_path / "ok"
+    _make_synthetic_dists(ok_dir, valid_meta)
+    proc_ok = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script],
+        cwd=ok_dir,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr
+
+    # 2. Tampered extra marker ("fourth") must FAIL
+    fourth_meta = valid_meta.replace(
+        "Provides-Extra: adk\n",
+        "Provides-Extra: fourth\n"
+        "Requires-Dist: google-adk; extra == 'fourth'\n"
+        "Provides-Extra: adk\n",
+    )
+    fourth_dir = tmp_path / "fourth"
+    _make_synthetic_dists(fourth_dir, fourth_meta)
+    proc_fourth = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script],
+        cwd=fourth_dir,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_fourth.returncode != 0, "Expected metadata gate to reject unexpected extra 'fourth'"
+
+    # 3. Unbounded requirement ("google-adk;") must FAIL
+    unbounded_meta = valid_meta.replace(
+        "Requires-Dist: google-adk<3,>=2.17; extra == 'adk'\n",
+        "Requires-Dist: google-adk; extra == 'adk'\n",
+    )
+    unbounded_dir = tmp_path / "unbounded"
+    _make_synthetic_dists(unbounded_dir, unbounded_meta)
+    proc_unbounded = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", script],
+        cwd=unbounded_dir,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_unbounded.returncode != 0, (
+        "Expected metadata gate to reject unbounded 'google-adk;' requirement"
+    )
 
 
 @pytest.mark.skipif(

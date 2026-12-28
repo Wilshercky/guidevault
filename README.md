@@ -4,22 +4,22 @@
 
 `guidevault` is a domain-agnostic **Guidance Vault**, runtime ADK adapter, and domain-expert evaluation companion for Google ADK agents (`google-adk==2.17.1`), keeping human-approved operating rules separate from tool-policy enforcement (`tiergate[adk]==0.5.0`).
 
-See [GLOSSARY.md](GLOSSARY.md) for the canonical 10-term domain language and [docs/adr/](docs/adr/) for locked architectural decisions (`ADR-0001` through `ADR-0004`).
+See [GLOSSARY.md](GLOSSARY.md) for the canonical 11-term domain language and [docs/adr/](docs/adr/) for locked architectural decisions (`ADR-0001` through `ADR-0005`).
 
 ## Installation
 
-`guidevault` ships a domain-agnostic core package plus an optional isolated `text2sql` **Domain Pack**. Core `guidevault` never imports `sqlglot` or `sqlite3`, and `google.adk` is imported lazily only when ADK runtime adapters or the `--app` evaluation runner are invoked.
+`guidevault` ships a 2-dependency domain-agnostic core package (`pydantic`, `pyyaml`) plus atomic optional extras (`[adk]`, `[mcp]`, `[text2sql]`). Core `guidevault` never imports `google.adk`, `google.genai`, `tiergate`, `mcp`, `sqlglot`, or `sqlite3`.
 
-Core-only local environment (zero `sqlglot`, zero eager `google.adk` import):
+Minimal 2-dependency core local environment (zero optional extras, zero `tiergate`):
 
 ```sh
-uv sync --frozen --no-extra text2sql
+uv sync --frozen --no-dev --no-group test --no-extra adk --no-extra mcp --no-extra text2sql
 ```
 
-Full local development environment with the optional `text2sql` **Domain Pack**:
+Full local development environment (all optional extras + dev tooling):
 
 ```sh
-uv sync --frozen --extra text2sql --group dev
+make sync
 ```
 
 ## Shipped Architecture & Capabilities (M1–M4)
@@ -145,11 +145,11 @@ make sync
 make check
 ```
 
-Verify core SQL and lazy ADK isolation without the optional `[text2sql]` extra:
+Verify minimal 2-dependency core isolation (zero `google-adk`, `sqlglot`, `tiergate`, or `mcp`):
 
 ```sh
-uv sync --frozen --no-extra text2sql
-uv run --no-sync python -c "import importlib.util, sys, guidevault; assert importlib.util.find_spec('sqlglot') is None; assert 'google.adk' not in sys.modules"
+uv sync --frozen --no-dev --no-group test --no-extra adk --no-extra mcp --no-extra text2sql
+uv run --no-sync python -c "import importlib.util, guidevault; assert importlib.util.find_spec('google') is None or importlib.util.find_spec('google.adk') is None; assert importlib.util.find_spec('sqlglot') is None; assert importlib.util.find_spec('tiergate') is None; assert importlib.util.find_spec('mcp') is None"
 ```
 
 Run all local pre-commit hooks:
