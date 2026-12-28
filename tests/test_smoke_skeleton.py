@@ -6,10 +6,7 @@ from importlib.metadata import EntryPoint, version
 from pathlib import Path
 
 import pytest
-from google.adk.apps import App
-from google.adk.plugins import BasePlugin
 from pydantic import ValidationError
-from tiergate.adapters.adk import TiergateAdkPlugin
 
 import guidevault
 from guidevault.cli import main as cli_main
@@ -30,6 +27,7 @@ from guidevault.models import (
     SweepSlice,
 )
 from guidevault.registry import DomainPackRegistry
+from tests._optional_deps import has_google_adk, has_tiergate
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -44,6 +42,7 @@ GLOSSARY_TERMS: tuple[str, ...] = (
     "Dynamic Oracle",
     "Domain Pack",
     "Sweep Profile",
+    "Guidance Runtime",
 )
 
 EXPECTED_ADRS: tuple[str, ...] = (
@@ -51,10 +50,23 @@ EXPECTED_ADRS: tuple[str, ...] = (
     "0002-sibling-adk-plugin-ahead-of-frozen-tiergate.md",
     "0003-paired-adk-evalset-and-checks-via-core-runner.md",
     "0004-isolated-text2sql-pack-and-reexecuted-sqlite-oracle.md",
+    "0005-decoupled-core-python-runtime-and-mcp-adapter.md",
 )
 
 
+def test_core_version() -> None:
+    assert guidevault.__version__ == "0.1.1"
+
+
+@pytest.mark.skipif(
+    not (has_google_adk() and has_tiergate()),
+    reason="requires optional guidevault[adk] and dev companion tiergate",
+)
 def test_version_and_companion_imports() -> None:
+    from google.adk.apps import App
+    from google.adk.plugins import BasePlugin
+    from tiergate.adapters.adk import TiergateAdkPlugin
+
     assert guidevault.__version__ == "0.1.1"
     assert version("tiergate") == "0.5.0"
     assert version("google-adk") == "2.17.1"

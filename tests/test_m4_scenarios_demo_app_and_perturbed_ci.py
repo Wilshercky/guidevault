@@ -35,6 +35,7 @@ from guidevault.packs.text2sql.sweeps import (
     COMMERCE_STANDARD,
 )
 from guidevault.registry import DomainPackRegistry
+from tests._optional_deps import has_google_adk, has_tiergate
 
 
 def _sha256_file(path: Path) -> str:
@@ -191,6 +192,10 @@ def test_compile_time_missing_sweep_param_on_sqlite_oracle(tmp_path: Path) -> No
     assert exc_info.value.code == "MISSING_SWEEP_PARAM"
 
 
+@pytest.mark.skipif(
+    not (has_google_adk() and has_tiergate()),
+    reason="requires guidevault[adk,text2sql] and dev companion tiergate",
+)
 async def test_demo_app_offline_adk_runner_and_tiergate_deny_leaves_db_untouched(
     tmp_path: Path,
 ) -> None:
@@ -317,6 +322,10 @@ def test_commerce_edge_cases_empty_quarter_tie_breaker_and_top_one(tmp_path: Pat
     assert top1_env["row_count"] == 1
 
 
+@pytest.mark.skipif(
+    not (has_google_adk() and has_tiergate()),
+    reason="requires guidevault[adk,text2sql] and dev companion tiergate",
+)
 def test_eval_cli_app_driver_runs_demo_app_offline_across_all_scenarios(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

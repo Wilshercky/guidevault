@@ -45,14 +45,43 @@ jobs:
           print(f"Verified release tag matches pyproject.toml: {actual}")
           PY
 
-      - name: Core-only install check (no sqlglot, lazy google.adk)
+      - name: Core-only install check (2-dep core, zero extras, zero tiergate)
         run: |
-          uv sync --frozen --no-extra text2sql
-          uv run --no-sync python -c "import importlib.util, sys, guidevault; assert importlib.util.find_spec('sqlglot') is None; assert 'google.adk' not in sys.modules"
+          uv sync --frozen --no-dev --no-group test --no-extra adk --no-extra mcp --no-extra text2sql
+          uv run --no-sync python - <<'PY'
+          import importlib.util
 
-      - name: Full dev + text2sql offline gate
+          import guidevault
+          from guidevault.errors import MissingDomainPackError
+          from guidevault.registry import DomainPackRegistry
+
+          assert (
+              importlib.util.find_spec("google") is None
+              or importlib.util.find_spec("google.adk") is None
+          )
+          assert importlib.util.find_spec("sqlglot") is None
+          assert importlib.util.find_spec("tiergate") is None
+          assert importlib.util.find_spec("mcp") is None
+
+          try:
+              _ = guidevault.GuidevaultAdkPlugin
+          except ImportError as exc:
+              assert "pip install 'guidevault[adk]'" in str(exc), str(exc)
+          else:
+              raise AssertionError("Expected ImportError when google-adk is absent")
+
+          registry = DomainPackRegistry()
+          try:
+              registry.get_pack("text2sql")
+          except MissingDomainPackError as exc:
+              assert exc.code == "MISSING_DOMAIN_PACK", exc.code
+          else:
+              raise AssertionError("Expected MISSING_DOMAIN_PACK when sqlglot is absent")
+          PY
+
+      - name: Full dev + extras offline gate
         run: |
-          uv sync --frozen --extra text2sql --group dev
+          make sync
           make check
 
       - name: Build wheel and sdist
@@ -101,22 +130,39 @@ jobs:
                   f"Wheel Version={msg.get('Version')!r} != {expected_version!r}"
               )
 
-              provides_extras = [e.strip().lower() for e in msg.get_all("Provides-Extra", [])]
+              provides_extras = {e.strip().lower() for e in msg.get_all("Provides-Extra", [])}
               assert "eval" not in provides_extras, f"Unexpected eval extra: {provides_extras}"
+              assert {"adk", "mcp", "text2sql"}.issubset(provides_extras), (
+                  f"Missing expected extras: {provides_extras}"
+              )
 
-              saw_sqlglot = False
+              core_pkgs: set[str] = set()
+              extra_pkgs: dict[str, set[str]] = {"adk": set(), "mcp": set(), "text2sql": set()}
               for req in msg.get_all("Requires-Dist", []):
                   lowered = req.lower()
                   assert "google-adk[eval]" not in lowered, f"Forbidden google-adk[eval]: {req!r}"
                   assert not re.search(r"""extra\s*==\s*['"]eval['"]""", lowered), (
                       f"Forbidden eval extra requirement: {req!r}"
                   )
-                  if "sqlglot" in lowered:
-                      saw_sqlglot = True
-                      assert re.search(r"""extra\s*==\s*['"]text2sql['"]""", lowered), (
-                          f"sqlglot must only appear as extra == 'text2sql', got: {req!r}"
-                      )
-              assert saw_sqlglot, "Expected optional sqlglot requirement under text2sql extra"
+                  assert not lowered.startswith("tiergate"), (
+                      f"tiergate must not appear in wheel Requires-Dist: {req!r}"
+                  )
+                  pkg_match = re.match(r"^\s*([a-z0-9][a-z0-9._-]*)", lowered)
+                  assert pkg_match is not None, f"Unable to parse Requires-Dist: {req!r}"
+                  pkg_name = re.sub(r"[-_.]+", "-", pkg_match.group(1))
+                  extra_match = re.search(r"""extra\s*==\s*['"]([a-z0-9_-]+)['"]""", lowered)
+                  if extra_match is None:
+                      core_pkgs.add(pkg_name)
+                  else:
+                      extra_name = extra_match.group(1)
+                      extra_pkgs.setdefault(extra_name, set()).add(pkg_name)
+
+              assert core_pkgs == {"pydantic", "pyyaml"}, (
+                  f"Core wheel dependencies must be strictly pydantic and pyyaml, got {core_pkgs}"
+              )
+              assert extra_pkgs["adk"] == {"google-adk"}, extra_pkgs
+              assert extra_pkgs["mcp"] == {"mcp"}, extra_pkgs
+              assert extra_pkgs["text2sql"] == {"sqlglot"}, extra_pkgs
 
               ep_parser = configparser.ConfigParser()
               ep_parser.read_string(zf.read(ep_files[0]).decode("utf-8"))
@@ -170,8 +216,20 @@ jobs:
               expected_version,
           )
           assert importlib.metadata.version("guidevault") == expected_version
+          assert (
+              importlib.util.find_spec("google") is None
+              or importlib.util.find_spec("google.adk") is None
+          )
           assert importlib.util.find_spec("sqlglot") is None
-          assert "google.adk" not in sys.modules
+          assert importlib.util.find_spec("tiergate") is None
+          assert importlib.util.find_spec("mcp") is None
+
+          try:
+              _ = guidevault.GuidevaultAdkPlugin
+          except ImportError as exc:
+              assert "pip install 'guidevault[adk]'" in str(exc), str(exc)
+          else:
+              raise AssertionError("Expected ImportError when google-adk is absent")
 
           registry = DomainPackRegistry()
           try:
@@ -183,7 +241,7 @@ jobs:
 
           print(
               f"Smoke-installed core guidevault {guidevault.__version__} cleanly "
-              "(zero sqlglot, lazy google.adk, MISSING_DOMAIN_PACK verified)"
+              "(2-dep core, zero adk/sqlglot/tiergate/mcp, MISSING_DOMAIN_PACK verified)"
           )
           PY
 

@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from guidevault.adk_plugin import GuidevaultAdkPlugin
 from guidevault.cli import main as cli_main
 from guidevault.errors import (
     GuidevaultError,
@@ -39,6 +38,7 @@ from guidevault.trace import (
     save_invocation_trace,
 )
 from guidevault.vault import init_vault
+from tests._optional_deps import has_google_adk
 
 
 def _write_note(
@@ -92,7 +92,10 @@ def _write_note(
 # --- B1: Missing observations must never produce a positive session.state verdict ---
 
 
+@pytest.mark.skipif(not has_google_adk(), reason="requires optional extra guidevault[adk]")
 def test_b1_unobserved_save_trace_fails_closed(tmp_path: Path) -> None:
+    from guidevault.adk_plugin import GuidevaultAdkPlugin
+
     vault = init_vault(tmp_path / "vault")
     plugin = GuidevaultAdkPlugin(vault_root=vault)
 

@@ -10,15 +10,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from google.adk.agents import LlmAgent
-from google.adk.apps import App
-from google.adk.models.base_llm import BaseLlm
-from google.adk.models.llm_request import LlmRequest
-from google.adk.models.llm_response import LlmResponse
-from google.genai import types
 from pydantic import BaseModel, ConfigDict, PrivateAttr
 
-from guidevault.adk_plugin import GuidevaultAdkPlugin
 from guidevault.cli import main as cli_main
 from guidevault.errors import (
     PathFenceViolationError,
@@ -40,6 +33,7 @@ from guidevault.models import (
 from guidevault.promote import promote_review_note
 from guidevault.registry import DomainPack, DomainPackRegistry
 from guidevault.vault import append_approval, init_vault, load_guidance_cards
+from tests._optional_deps import has_google_adk, has_tiergate
 
 
 class _OptionOracleSpec(BaseModel):
@@ -416,11 +410,21 @@ def test_eval_pack_options_passed_to_dynamic_oracle(tmp_path: Path) -> None:
     assert rep_bad.exit_code is EvalExitCode.FAIL
 
 
+@pytest.mark.skipif(not has_google_adk(), reason="requires optional extra guidevault[adk]")
 def test_eval_app_driver_runs_offline_scripted_base_llm_with_guidevault_plugin(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    from google.adk.agents import LlmAgent
+    from google.adk.apps import App
+    from google.adk.models.base_llm import BaseLlm
+    from google.adk.models.llm_request import LlmRequest
+    from google.adk.models.llm_response import LlmResponse
+    from google.genai import types
+
+    from guidevault.adk_plugin import GuidevaultAdkPlugin
+
     vault, _, _ = _setup_promoted_vault(tmp_path)
 
     class _ScriptedLlm(BaseLlm):
@@ -476,18 +480,29 @@ def test_eval_app_driver_runs_offline_scripted_base_llm_with_guidevault_plugin(
     assert report_data["errored"] == 0
 
 
+@pytest.mark.skipif(
+    not (has_google_adk() and has_tiergate()),
+    reason="requires optional extra guidevault[adk] and dev companion tiergate",
+)
 def test_eval_app_driver_catches_real_tiergate_deny_and_lazy_import_isolation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    import subprocess
     from typing import cast
 
+    from google.adk.agents import LlmAgent
+    from google.adk.apps import App
+    from google.adk.models.base_llm import BaseLlm
+    from google.adk.models.llm_request import LlmRequest
+    from google.adk.models.llm_response import LlmResponse
     from google.adk.plugins import BasePlugin
+    from google.genai import types
     from tiergate import Stage
     from tiergate.adapters.adk import TiergateAdkPlugin
     from tiergate.policies import ToolPolicy
+
+    from guidevault.adk_plugin import GuidevaultAdkPlugin
 
     vault, _, _ = _setup_promoted_vault(tmp_path)
 
@@ -578,6 +593,10 @@ def test_eval_app_driver_catches_real_tiergate_deny_and_lazy_import_isolation(
         ]
     ) == int(EvalExitCode.ERROR)
     capsys.readouterr()
+
+
+def test_m3_exports_never_eagerly_import_google_adk() -> None:
+    import subprocess
 
     # Verify M3 exports in guidevault still import with ZERO eager google.adk import
     code = (

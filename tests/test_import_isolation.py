@@ -57,9 +57,113 @@ def test_rejects_dynamic_import_module(tmp_path: Path) -> None:
 
 
 def test_allows_imports_inside_packs_directory(tmp_path: Path) -> None:
-    _make_core_file(tmp_path, "__init__.py", "__version__ = '0.1.0'\n")
+    _make_core_file(tmp_path, "__init__.py", "__version__ = '0.1.1'\n")
     _make_core_file(tmp_path, "packs/text2sql/__init__.py", "import sqlite3\nimport sqlglot\n")
     assert check_source_tree(tmp_path) == []
+
+
+def test_rejects_all_forbidden_core_framework_and_pack_imports(tmp_path: Path) -> None:
+    for idx, stmt in enumerate(
+        (
+            "import google.adk\n",
+            "from google.adk.apps import App\n",
+            "from google.genai import types\n",
+            "import tiergate\n",
+            "import mcp\n",
+            "import importlib\nimportlib.import_module('google.adk.runners')\n",
+            "import importlib\nimportlib.import_module('tiergate.policies')\n",
+            "__import__('mcp')\n",
+        )
+    ):
+        _make_core_file(tmp_path, f"bad_{idx}.py", stmt)
+    violations = check_source_tree(tmp_path)
+    assert len(violations) >= 8
+    for expected in ("google.adk", "google.genai", "tiergate", "mcp"):
+        assert any(expected in v for v in violations), f"Missing violation for {expected}"
+
+
+def test_adapter_boundary_isolation_rules(tmp_path: Path) -> None:
+    # Valid adapter boundaries pass cleanly
+    _make_core_file(tmp_path, "__init__.py", "__version__ = '0.1.1'\n")
+    _make_core_file(tmp_path, "adapters/__init__.py", "__all__: list[str] = []\n")
+    _make_core_file(
+        tmp_path,
+        "adapters/adk.py",
+        "from google.adk.apps import App\nfrom google.genai import types\n",
+    )
+    _make_core_file(tmp_path, "adapters/mcp.py", "import mcp\n")
+    assert check_source_tree(tmp_path) == []
+
+    # adapters/adk.py forbids tiergate, mcp, sqlglot, sqlite3, guidevault.packs
+    _make_core_file(
+        tmp_path,
+        "adapters/adk.py",
+        (
+            "import tiergate\n"
+            "import mcp\n"
+            "import sqlglot\n"
+            "import sqlite3\n"
+            "from ..packs import text2sql\n"
+        ),
+    )
+    adk_violations = check_source_tree(tmp_path)
+    for forbidden in ("tiergate", "mcp", "sqlglot", "sqlite3", "guidevault.packs"):
+        assert any(forbidden in v for v in adk_violations), (
+            f"Expected adapters/adk.py violation for {forbidden}, got {adk_violations}"
+        )
+
+    # adapters/mcp.py forbids google.adk, google.genai, tiergate, sqlglot, sqlite3, guidevault.packs
+    _make_core_file(tmp_path, "adapters/adk.py", "from google.adk.apps import App\n")
+    _make_core_file(
+        tmp_path,
+        "adapters/mcp.py",
+        (
+            "import google.adk\n"
+            "from google.genai import types\n"
+            "import tiergate\n"
+            "import sqlglot\n"
+            "import sqlite3\n"
+            "import guidevault.packs\n"
+        ),
+    )
+    mcp_violations = check_source_tree(tmp_path)
+    for forbidden in (
+        "google.adk",
+        "google.genai",
+        "tiergate",
+        "sqlglot",
+        "sqlite3",
+        "guidevault.packs",
+    ):
+        assert any(forbidden in v for v in mcp_violations), (
+            f"Expected adapters/mcp.py violation for {forbidden}, got {mcp_violations}"
+        )
+
+    # adapters/__init__.py forbids eager imports of optional deps or concrete adapters
+    _make_core_file(tmp_path, "adapters/mcp.py", "import mcp\n")
+    _make_core_file(
+        tmp_path,
+        "adapters/__init__.py",
+        "from . import adk\nimport mcp\nimport google.adk\n",
+    )
+    init_violations = check_source_tree(tmp_path)
+    assert len(init_violations) >= 3
+
+
+def test_rejects_forbidden_core_packages_in_pyproject_dependencies(tmp_path: Path) -> None:
+    pyproject = tmp_path / "pyproject.toml"
+    lockfile = tmp_path / "uv.lock"
+    pyproject.write_text(
+        "[project]\n"
+        'name = "guidevault"\n'
+        'dependencies = ["pydantic>=2.12,<3", "google-adk>=2.17", "google-genai>=1.0", '
+        '"tiergate>=0.5.0", "mcp>=1.25", "sqlglot>=25.0"]\n',
+        encoding="utf-8",
+    )
+    lockfile.write_text('version = 1\n[[package]]\nname = "pydantic"\n', encoding="utf-8")
+    violations = check_lockfile(pyproject, lockfile)
+    for pkg in ("google-adk", "google-genai", "tiergate", "mcp", "sqlglot"):
+        assert any(pkg in v for v in violations), f"Missing core dep violation for {pkg}"
 
 
 def test_rejects_sqlglot_in_core_dependencies(tmp_path: Path) -> None:

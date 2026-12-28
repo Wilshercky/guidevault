@@ -12,9 +12,46 @@ from pathlib import Path
 from typing import Any, cast
 
 FORBIDDEN_CORE_MODULES: tuple[str, ...] = (
+    "google.adk",
+    "google.genai",
+    "tiergate",
+    "mcp",
     "sqlglot",
     "sqlite3",
     "guidevault.packs",
+)
+
+FORBIDDEN_ADAPTER_INIT_MODULES: tuple[str, ...] = (
+    *FORBIDDEN_CORE_MODULES,
+    "guidevault.adapters.adk",
+    "guidevault.adapters.mcp",
+)
+
+FORBIDDEN_ADK_ADAPTER_MODULES: tuple[str, ...] = (
+    "tiergate",
+    "mcp",
+    "sqlglot",
+    "sqlite3",
+    "guidevault.packs",
+)
+
+FORBIDDEN_MCP_ADAPTER_MODULES: tuple[str, ...] = (
+    "google.adk",
+    "google.genai",
+    "tiergate",
+    "sqlglot",
+    "sqlite3",
+    "guidevault.packs",
+)
+
+FORBIDDEN_CORE_PACKAGES: frozenset[str] = frozenset(
+    {
+        "google-adk",
+        "google-genai",
+        "tiergate",
+        "mcp",
+        "sqlglot",
+    }
 )
 
 FORBIDDEN_EVAL_PACKAGES: frozenset[str] = frozenset(
@@ -36,11 +73,29 @@ def _normalize_pkg(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def _is_forbidden_module(module_name: str) -> bool:
+def _is_forbidden_module(module_name: str, forbidden_modules: tuple[str, ...]) -> bool:
     return any(
         module_name == forbidden or module_name.startswith(f"{forbidden}.")
-        for forbidden in FORBIDDEN_CORE_MODULES
+        for forbidden in forbidden_modules
     )
+
+
+def _policy_for_file(rel_in_pkg: Path) -> tuple[str, tuple[str, ...]] | None:
+    """Return (scope_label, forbidden_modules) for a Python file under src/guidevault/."""
+    parts = rel_in_pkg.parts
+    if not parts:
+        return ("core", FORBIDDEN_CORE_MODULES)
+    if parts[0] == "packs":
+        return None
+    if parts[0] == "adapters":
+        if len(parts) == 2 and parts[1] == "__init__.py":
+            return ("adapter-init", FORBIDDEN_ADAPTER_INIT_MODULES)
+        if len(parts) == 2 and parts[1] == "adk.py":
+            return ("adapter-adk", FORBIDDEN_ADK_ADAPTER_MODULES)
+        if len(parts) == 2 and parts[1] == "mcp.py":
+            return ("adapter-mcp", FORBIDDEN_MCP_ADAPTER_MODULES)
+        return ("adapter", FORBIDDEN_CORE_MODULES)
+    return ("core", FORBIDDEN_CORE_MODULES)
 
 
 def _resolve_relative_module(
@@ -100,7 +155,7 @@ def _extract_dynamic_import_target(
 
 
 def check_source_tree(root: Path) -> list[str]:
-    """AST-scan core guidevault modules (excluding packs/) for forbidden imports."""
+    """AST-scan core and adapter guidevault modules (excluding packs/) for forbidden imports."""
     src_root = root / "src"
     core_root = src_root / "guidevault"
     if not core_root.is_dir():
@@ -109,8 +164,10 @@ def check_source_tree(root: Path) -> list[str]:
     violations: list[str] = []
     for py_file in sorted(core_root.rglob("*.py")):
         rel_in_pkg = py_file.relative_to(core_root)
-        if rel_in_pkg.parts and rel_in_pkg.parts[0] == "packs":
+        policy = _policy_for_file(rel_in_pkg)
+        if policy is None:
             continue
+        scope_label, forbidden_modules = policy
 
         rel_display = py_file.relative_to(root).as_posix()
         try:
@@ -122,44 +179,45 @@ def check_source_tree(root: Path) -> list[str]:
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    if _is_forbidden_module(alias.name):
+                    if _is_forbidden_module(alias.name, forbidden_modules):
                         violations.append(
-                            f"{rel_display}:{node.lineno}: forbidden core import '{alias.name}'"
+                            f"{rel_display}:{node.lineno}: forbidden {scope_label} import "
+                            f"'{alias.name}'"
                         )
             elif isinstance(node, ast.ImportFrom):
                 if node.level > 0:
                     resolved = _resolve_relative_module(py_file, src_root, node.level, node.module)
-                    if resolved and _is_forbidden_module(resolved):
+                    if resolved and _is_forbidden_module(resolved, forbidden_modules):
                         violations.append(
-                            f"{rel_display}:{node.lineno}: forbidden relative core import "
+                            f"{rel_display}:{node.lineno}: forbidden relative {scope_label} import "
                             f"resolving to '{resolved}'"
                         )
                     for alias in node.names:
                         candidate = f"{resolved}.{alias.name}" if resolved else alias.name
-                        if _is_forbidden_module(candidate):
+                        if _is_forbidden_module(candidate, forbidden_modules):
                             violations.append(
-                                f"{rel_display}:{node.lineno}: forbidden relative core import "
-                                f"resolving to '{candidate}'"
+                                f"{rel_display}:{node.lineno}: forbidden relative {scope_label} "
+                                f"import resolving to '{candidate}'"
                             )
                 else:
-                    if node.module and _is_forbidden_module(node.module):
+                    if node.module and _is_forbidden_module(node.module, forbidden_modules):
                         violations.append(
-                            f"{rel_display}:{node.lineno}: forbidden core import from "
+                            f"{rel_display}:{node.lineno}: forbidden {scope_label} import from "
                             f"'{node.module}'"
                         )
                     if node.module:
                         for alias in node.names:
                             candidate = f"{node.module}.{alias.name}"
-                            if _is_forbidden_module(candidate):
+                            if _is_forbidden_module(candidate, forbidden_modules):
                                 violations.append(
-                                    f"{rel_display}:{node.lineno}: forbidden core import "
+                                    f"{rel_display}:{node.lineno}: forbidden {scope_label} import "
                                     f"'{candidate}'"
                                 )
             elif isinstance(node, ast.Call):
                 dynamic_target = _extract_dynamic_import_target(node, py_file, src_root)
-                if dynamic_target and _is_forbidden_module(dynamic_target):
+                if dynamic_target and _is_forbidden_module(dynamic_target, forbidden_modules):
                     violations.append(
-                        f"{rel_display}:{node.lineno}: forbidden dynamic core import "
+                        f"{rel_display}:{node.lineno}: forbidden dynamic {scope_label} import "
                         f"'{dynamic_target}'"
                     )
 
@@ -170,7 +228,7 @@ def _check_requirement_list(
     requirements: list[Any],
     *,
     section: str,
-    forbid_sqlglot: bool,
+    forbid_core_optionals: bool,
 ) -> list[str]:
     violations: list[str] = []
     for item in requirements:
@@ -183,9 +241,9 @@ def _check_requirement_list(
         extras_raw = match.group(2) or ""
         extras = {_normalize_pkg(e.strip()) for e in extras_raw.split(",") if e.strip()}
 
-        if forbid_sqlglot and pkg_name == "sqlglot":
+        if forbid_core_optionals and pkg_name in FORBIDDEN_CORE_PACKAGES:
             violations.append(
-                f"pyproject.toml [{section}]: 'sqlglot' must not appear in core dependencies"
+                f"pyproject.toml [{section}]: '{pkg_name}' must not appear in core dependencies"
             )
         if pkg_name == "google-adk" and "eval" in extras:
             violations.append(f"pyproject.toml [{section}]: forbidden extra 'google-adk[eval]'")
@@ -209,7 +267,7 @@ def _as_list(value: object) -> list[Any]:
 
 
 def check_lockfile(pyproject_path: Path, lock_path: Path) -> list[str]:
-    """Validate pyproject.toml and uv.lock for SQL isolation and zero eval extras."""
+    """Validate pyproject.toml and uv.lock for core/adapter isolation and zero eval extras."""
     violations: list[str] = []
 
     if not pyproject_path.is_file():
@@ -221,7 +279,7 @@ def check_lockfile(pyproject_path: Path, lock_path: Path) -> list[str]:
         _check_requirement_list(
             _as_list(project.get("dependencies")),
             section="project.dependencies",
-            forbid_sqlglot=True,
+            forbid_core_optionals=True,
         )
     )
     optional_deps = _as_dict(project.get("optional-dependencies"))
@@ -230,7 +288,7 @@ def check_lockfile(pyproject_path: Path, lock_path: Path) -> list[str]:
             _check_requirement_list(
                 _as_list(extra_reqs),
                 section=f"project.optional-dependencies.{extra_name}",
-                forbid_sqlglot=False,
+                forbid_core_optionals=False,
             )
         )
 
@@ -240,7 +298,7 @@ def check_lockfile(pyproject_path: Path, lock_path: Path) -> list[str]:
             _check_requirement_list(
                 _as_list(group_reqs),
                 section=f"dependency-groups.{group_name}",
-                forbid_sqlglot=False,
+                forbid_core_optionals=False,
             )
         )
 
@@ -264,7 +322,7 @@ def check_lockfile(pyproject_path: Path, lock_path: Path) -> list[str]:
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point for import isolation and dependency checks."""
     parser = argparse.ArgumentParser(
-        description="Verify core SQL import isolation and lockfile dependency boundaries."
+        description="Verify core/adapter import isolation and lockfile dependency boundaries."
     )
     parser.add_argument(
         "--root",
@@ -284,7 +342,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"IMPORT_ISOLATION_FAIL: {violation}", file=sys.stderr)
         return 1
 
-    print("check_imports: PASS (core SQL isolation & zero google-adk[eval] verified)")
+    print("check_imports: PASS (core/adapter isolation & zero google-adk[eval] verified)")
     return 0
 
 

@@ -10,11 +10,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from google.adk.agents import LlmAgent
-from google.adk.apps import App
-from google.adk.models.base_llm import BaseLlm
-from google.adk.models.llm_request import LlmRequest
-from google.adk.models.llm_response import LlmResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from guidevault.cli import main as cli_main
@@ -46,6 +41,7 @@ from guidevault.models import (
 from guidevault.promote import promote_review_note
 from guidevault.registry import DomainPack, DomainPackRegistry
 from guidevault.vault import init_vault, load_approvals
+from tests._optional_deps import has_google_adk
 
 
 class _EchoOracleSpec(BaseModel):
@@ -737,11 +733,18 @@ def test_b9_missing_invariant_pack_vs_unknown_kind_in_registered_pack(tmp_path: 
 # --- B10: ADK execution error exits 2 with typed EvalRuntimeError ---
 
 
+@pytest.mark.skipif(not has_google_adk(), reason="requires optional extra guidevault[adk]")
 def test_b10_adk_llm_runtime_error_exits_2_not_1(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    from google.adk.agents import LlmAgent
+    from google.adk.apps import App
+    from google.adk.models.base_llm import BaseLlm
+    from google.adk.models.llm_request import LlmRequest
+    from google.adk.models.llm_response import LlmResponse
+
     vault, _ = _setup_promoted_shade_vault(tmp_path)
 
     class _ExplodingLlm(BaseLlm):

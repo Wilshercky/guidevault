@@ -1,7 +1,7 @@
 .PHONY: sync lint typecheck check-imports check-cleanroom test check
 
 sync:
-	uv sync --frozen --extra text2sql --group dev
+	uv sync --frozen --extra adk --extra mcp --extra text2sql --group dev
 
 lint:
 	uv run --no-sync ruff check .

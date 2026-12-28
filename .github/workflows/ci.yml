@@ -27,12 +27,96 @@ jobs:
       - name: Install Python 3.12
         run: uv python install 3.12
 
-      - name: Core-only install check (no sqlglot)
+      - name: Minimal 2-dep core smoke (zero extras, zero tiergate)
         run: |
-          uv sync --frozen --no-extra text2sql
-          uv run --no-sync python -c "import importlib.util, guidevault; assert importlib.util.find_spec('sqlglot') is None"
+          uv sync --frozen --no-dev --no-group test --no-extra adk --no-extra mcp --no-extra text2sql
+          uv run --no-sync guidevault --help > /dev/null
+          uv run --no-sync python - <<'PY'
+          import importlib.util
 
-      - name: Full dev + text2sql offline gate
+          import guidevault
+          from guidevault.errors import MissingDomainPackError
+          from guidevault.registry import DomainPackRegistry
+
+          assert (
+              importlib.util.find_spec("google") is None
+              or importlib.util.find_spec("google.adk") is None
+          )
+          assert importlib.util.find_spec("sqlglot") is None
+          assert importlib.util.find_spec("tiergate") is None
+          assert importlib.util.find_spec("mcp") is None
+
+          try:
+              _ = guidevault.GuidevaultAdkPlugin
+          except ImportError as exc:
+              assert "pip install 'guidevault[adk]'" in str(exc), str(exc)
+          else:
+              raise AssertionError("Expected ImportError when google-adk is absent")
+
+          registry = DomainPackRegistry()
+          try:
+              registry.get_pack("text2sql")
+          except MissingDomainPackError as exc:
+              assert exc.code == "MISSING_DOMAIN_PACK", exc.code
+          else:
+              raise AssertionError("Expected MISSING_DOMAIN_PACK when sqlglot is absent")
+          PY
+
+      - name: Isolated core-only unit tests (group test, zero extras, zero tiergate)
         run: |
-          uv sync --frozen --extra text2sql --group dev
+          uv sync --frozen --no-dev --group test --no-extra adk --no-extra mcp --no-extra text2sql
+          uv run --no-sync pytest
+          uv run --no-sync python - <<'PY'
+          import importlib.util
+
+          assert (
+              importlib.util.find_spec("google") is None
+              or importlib.util.find_spec("google.adk") is None
+          )
+          assert importlib.util.find_spec("sqlglot") is None
+          assert importlib.util.find_spec("tiergate") is None
+          assert importlib.util.find_spec("mcp") is None
+          PY
+
+      - name: Extra-isolated [adk] smoke (no sqlglot, mcp, or tiergate)
+        run: |
+          uv sync --frozen --no-dev --no-group test --extra adk --no-extra mcp --no-extra text2sql
+          uv run --no-sync python - <<'PY'
+          import importlib.util
+
+          import guidevault
+          import guidevault.adapters.adk
+          import guidevault.adk_plugin
+
+          assert (
+              guidevault.GuidevaultAdkPlugin
+              is guidevault.adk_plugin.GuidevaultAdkPlugin
+              is guidevault.adapters.adk.GuidevaultAdkPlugin
+          )
+          assert importlib.util.find_spec("sqlglot") is None
+          assert importlib.util.find_spec("tiergate") is None
+          assert importlib.util.find_spec("mcp") is None
+          PY
+
+      - name: Extra-isolated [text2sql] smoke (no google.adk, mcp, or tiergate)
+        run: |
+          uv sync --frozen --no-dev --no-group test --no-extra adk --no-extra mcp --extra text2sql
+          uv run --no-sync python - <<'PY'
+          import importlib.util
+
+          from guidevault.registry import DomainPackRegistry
+
+          pack = DomainPackRegistry().get_pack("text2sql")
+          assert pack.name == "text2sql"
+          assert (
+              importlib.util.find_spec("google") is None
+              or importlib.util.find_spec("google.adk") is None
+          )
+          assert importlib.util.find_spec("tiergate") is None
+          assert importlib.util.find_spec("mcp") is None
+          PY
+
+      - name: Full dev + extras offline gate
+        run: |
+          make sync
           make check
