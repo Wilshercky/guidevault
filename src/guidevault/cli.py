@@ -18,7 +18,7 @@ from guidevault.evaluator import evaluate_vault_checks, parse_pack_options
 from guidevault.lint import lint_vault
 from guidevault.models import ApprovalAction, EvalExitCode, GuidanceCard, GuidancePriority
 from guidevault.promote import promote_review_note
-from guidevault.trace import review_invocation_trace
+from guidevault.trace import review_invocation_trace, sanitize_trace_text
 from guidevault.vault import (
     append_approval,
     ensure_within_vault,
@@ -273,7 +273,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
             run_id=args.run_id,
         )
     except (GuidevaultError, OSError, ValueError) as exc:
-        print(f"guidevault eval failed: {exc}", file=sys.stderr)
+        print(f"guidevault eval failed: {sanitize_trace_text(str(exc))}", file=sys.stderr)
         return int(EvalExitCode.ERROR)
 
     for res in report.results:

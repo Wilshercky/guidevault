@@ -7,7 +7,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
@@ -56,6 +56,26 @@ _SENSITIVE_KEY_SUBSTRINGS: tuple[str, ...] = (
 def _is_sensitive_key(key: str) -> bool:
     lowered = key.lower()
     return any(sub in lowered for sub in _SENSITIVE_KEY_SUBSTRINGS)
+
+
+def sanitize_mapping_keys(
+    keys: Iterable[Any],
+    *,
+    extra_denylist: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """Sanitize mapping keys with deterministic _2/_3 collision disambiguation."""
+    allocated: list[str] = []
+    seen: set[str] = set()
+    for raw_key in keys:
+        sanitized_base = sanitize_trace_text(str(raw_key), extra_denylist=extra_denylist)
+        final_key = sanitized_base
+        suffix = 2
+        while final_key in seen:
+            final_key = f"{sanitized_base}_{suffix}"
+            suffix += 1
+        seen.add(final_key)
+        allocated.append(final_key)
+    return tuple(sorted(allocated))
 
 
 def sanitize_mapping_value(
@@ -166,7 +186,9 @@ class BoundedTraceBuffer:
         self._max_invocations = max_invocations
         self._max_events_per_invocation = max_events_per_invocation
         self._lock = threading.Lock()
+        self._next_token = 0
         self._invocation_order: OrderedDict[str, None] = OrderedDict()
+        self._tokens: dict[str, int] = {}
         self._traces: dict[str, deque[SanitizedTraceEvent]] = {}
         self._injected_cards: dict[str, list[InjectedCardRef]] = {}
         self._missing_card_ids: dict[str, tuple[str, ...]] = {}
@@ -176,11 +198,12 @@ class BoundedTraceBuffer:
         self._domains: dict[str, str] = {}
         self._eval_ids: dict[str, str | None] = {}
         self._params: dict[str, dict[str, Any]] = {}
-        self._audit_events: dict[str, list[dict[str, Any]]] = {}
+        self._audit_events: dict[str, deque[dict[str, Any]]] = {}
         self._session_state_empty: dict[str, bool | None] = {}
         self._session_state_keys: dict[str, tuple[str, ...]] = {}
 
     def _evict_entry_locked(self, evicted_id: str) -> None:
+        self._tokens.pop(evicted_id, None)
         self._traces.pop(evicted_id, None)
         self._injected_cards.pop(evicted_id, None)
         self._missing_card_ids.pop(evicted_id, None)
@@ -194,17 +217,48 @@ class BoundedTraceBuffer:
         self._session_state_empty.pop(evicted_id, None)
         self._session_state_keys.pop(evicted_id, None)
 
-    def _register_invocation_locked(self, invocation_id: str) -> None:
+    def _register_invocation_locked(self, invocation_id: str) -> int:
         if invocation_id not in self._invocation_order:
+            self._next_token += 1
+            token = self._next_token
             self._invocation_order[invocation_id] = None
+            self._tokens[invocation_id] = token
             while len(self._invocation_order) > self._max_invocations:
                 evicted_id, _ = self._invocation_order.popitem(last=False)
                 self._evict_entry_locked(evicted_id)
+            return token
+        return self._tokens[invocation_id]
 
-    def _require_retained_locked(self, invocation_id: str, owner_name: str) -> None:
+    def _require_retained_locked(
+        self,
+        invocation_id: str,
+        owner_name: str,
+        *,
+        expected_token: int | None = None,
+    ) -> None:
         if invocation_id not in self._invocation_order:
             raise TraceNotFoundError(
                 f"Invocation {invocation_id!r} is not retained in {owner_name}."
+            )
+        if expected_token is not None and self._tokens.get(invocation_id) != expected_token:
+            raise TraceNotFoundError(
+                f"Invocation {invocation_id!r} registration was evicted or replaced in "
+                f"{owner_name}."
+            )
+
+    def assert_retained(
+        self,
+        invocation_id: str,
+        *,
+        expected_token: int | None = None,
+        owner_name: str = "GuidanceRuntime",
+    ) -> None:
+        """Verify invocation_id (and optional registration token) is currently retained."""
+        with self._lock:
+            self._require_retained_locked(
+                invocation_id,
+                owner_name,
+                expected_token=expected_token,
             )
 
     def register_invocation(
@@ -217,16 +271,16 @@ class BoundedTraceBuffer:
         domain: str = "general",
         eval_id: str | None = None,
         params: Mapping[str, Any] | None = None,
-    ) -> None:
-        """Register an invocation in FIFO order, optionally rejecting duplicate retained IDs."""
+    ) -> int:
+        """Register an invocation in FIFO order and return its unique registration token."""
         with self._lock:
             if invocation_id in self._invocation_order:
                 if not allow_existing:
                     raise ValueError(
                         f"Invocation {invocation_id!r} already exists in the retained buffer."
                     )
-                return
-            self._register_invocation_locked(invocation_id)
+                return self._tokens[invocation_id]
+            token = self._register_invocation_locked(invocation_id)
             if user_prompt:
                 self._user_prompts[invocation_id] = user_prompt
             if agent_name:
@@ -235,6 +289,7 @@ class BoundedTraceBuffer:
             self._eval_ids[invocation_id] = eval_id
             if params is not None:
                 self._params[invocation_id] = copy.deepcopy(dict(params))
+            return token
 
     def generate_unique_invocation_id(self) -> str:
         """Generate a unique safe invocation_id not currently retained in the buffer."""
@@ -259,13 +314,18 @@ class BoundedTraceBuffer:
         guidance_block: str = "",
         verified_active_ids: Sequence[str] | None = None,
         require_present: bool = False,
+        expected_token: int | None = None,
         overwrite_empty_prompt: bool = True,
         owner_name: str = "GuidanceRuntime",
     ) -> None:
         """Record prompt, agent_name, injected card refs, missing card IDs, and guidance block."""
         with self._lock:
             if require_present:
-                self._require_retained_locked(invocation_id, owner_name)
+                self._require_retained_locked(
+                    invocation_id,
+                    owner_name,
+                    expected_token=expected_token,
+                )
             else:
                 self._register_invocation_locked(invocation_id)
 
@@ -304,13 +364,18 @@ class BoundedTraceBuffer:
         observed_state_empty: bool | None = None,
         observed_keys: tuple[str, ...] = (),
         require_present: bool = False,
+        expected_token: int | None = None,
         owner_name: str = "GuidanceRuntime",
     ) -> None:
         """Append a sanitized trace event and optional read-only session state observation."""
         copied_event = event.model_copy(deep=True)
         with self._lock:
             if require_present:
-                self._require_retained_locked(invocation_id, owner_name)
+                self._require_retained_locked(
+                    invocation_id,
+                    owner_name,
+                    expected_token=expected_token,
+                )
             else:
                 self._register_invocation_locked(invocation_id)
             bucket = self._traces.get(invocation_id)
@@ -344,12 +409,17 @@ class BoundedTraceBuffer:
         observed_state_empty: bool | None,
         observed_keys: tuple[str, ...],
         require_present: bool = True,
+        expected_token: int | None = None,
         owner_name: str = "GuidanceRuntime",
     ) -> None:
         """Record a read-only session state snapshot for an invocation."""
         with self._lock:
             if require_present:
-                self._require_retained_locked(invocation_id, owner_name)
+                self._require_retained_locked(
+                    invocation_id,
+                    owner_name,
+                    expected_token=expected_token,
+                )
             else:
                 self._register_invocation_locked(invocation_id)
             self._merge_session_state_locked(invocation_id, observed_state_empty, observed_keys)
@@ -360,21 +430,31 @@ class BoundedTraceBuffer:
         audit_event: dict[str, Any],
         *,
         require_present: bool = True,
+        expected_token: int | None = None,
         owner_name: str = "GuidanceRuntime",
     ) -> None:
-        """Buffer a defensively copied sanitized audit event for invocation_id."""
+        """Buffer a defensively copied sanitized audit event (bounded FIFO)."""
         copied = copy.deepcopy(audit_event)
         with self._lock:
             if require_present:
-                self._require_retained_locked(invocation_id, owner_name)
+                self._require_retained_locked(
+                    invocation_id,
+                    owner_name,
+                    expected_token=expected_token,
+                )
             else:
                 self._register_invocation_locked(invocation_id)
-            self._audit_events.setdefault(invocation_id, []).append(copied)
+            bucket = self._audit_events.get(invocation_id)
+            if bucket is None:
+                bucket = deque[dict[str, Any]](maxlen=self._max_events_per_invocation)
+                self._audit_events[invocation_id] = bucket
+            bucket.append(copied)
 
     def clear(self) -> None:
         """Release all retained invocation buffers in memory."""
         with self._lock:
             self._invocation_order.clear()
+            self._tokens.clear()
             self._traces.clear()
             self._injected_cards.clear()
             self._missing_card_ids.clear()
@@ -444,12 +524,17 @@ class BoundedTraceBuffer:
         eval_id: str | None = None,
         params: Mapping[str, Any] | None = None,
         require_present: bool = False,
+        expected_token: int | None = None,
         owner_name: str = "GuidanceRuntime",
     ) -> CaseRunRecord:
         """Build a frozen event-derived CaseRunRecord with defensive copies."""
         with self._lock:
             if require_present:
-                self._require_retained_locked(invocation_id, owner_name)
+                self._require_retained_locked(
+                    invocation_id,
+                    owner_name,
+                    expected_token=expected_token,
+                )
             events = tuple(ev.model_copy(deep=True) for ev in self._traces.get(invocation_id, ()))
             injected = tuple(
                 ref.model_copy(deep=True) for ref in self._injected_cards.get(invocation_id, ())
@@ -457,7 +542,7 @@ class BoundedTraceBuffer:
             prompt = self._user_prompts.get(invocation_id, "")
             stored_eval_id = self._eval_ids.get(invocation_id)
             stored_params = copy.deepcopy(self._params.get(invocation_id, {}))
-            audits = tuple(copy.deepcopy(self._audit_events.get(invocation_id, ())))
+            audits = tuple(copy.deepcopy(ev) for ev in self._audit_events.get(invocation_id, ()))
             state_empty = self._session_state_empty.get(invocation_id)
             state_keys = self._session_state_keys.get(invocation_id, ())
 
@@ -492,11 +577,16 @@ class BoundedTraceBuffer:
         domain: str | None = None,
         extra_audit_events: Sequence[dict[str, Any]] = (),
         defect_summary: str = "",
+        expected_token: int | None = None,
         owner_name: str = "GuidanceRuntime",
     ) -> InvocationTrace:
         """Build a frozen InvocationTrace from buffered runtime state."""
         with self._lock:
-            self._require_retained_locked(invocation_id, owner_name)
+            self._require_retained_locked(
+                invocation_id,
+                owner_name,
+                expected_token=expected_token,
+            )
             events = tuple(ev.model_copy(deep=True) for ev in self._traces.get(invocation_id, ()))
             injected = tuple(
                 ref.model_copy(deep=True) for ref in self._injected_cards.get(invocation_id, ())
@@ -506,7 +596,9 @@ class BoundedTraceBuffer:
             agent_name = self._agent_names.get(invocation_id, "")
             prompt = self._user_prompts.get(invocation_id, "")
             stored_domain = self._domains.get(invocation_id, "general")
-            buffered_audits = list(copy.deepcopy(self._audit_events.get(invocation_id, ())))
+            buffered_audits = [
+                copy.deepcopy(ev) for ev in self._audit_events.get(invocation_id, ())
+            ]
             state_empty = self._session_state_empty.get(invocation_id)
             state_keys = self._session_state_keys.get(invocation_id, ())
 
@@ -544,6 +636,7 @@ class InvocationRecorder:
         buffer: BoundedTraceBuffer,
         invocation_id: str,
         *,
+        registration_token: int,
         user_prompt: str = "",
         agent_name: str = "",
         domain: str = "general",
@@ -553,6 +646,7 @@ class InvocationRecorder:
         self._runtime = runtime
         self._buffer = buffer
         self._invocation_id = invocation_id
+        self._token = registration_token
         self._user_prompt = user_prompt
         self._agent_name = agent_name
         self._domain = domain
@@ -568,6 +662,10 @@ class InvocationRecorder:
     @property
     def runtime(self) -> GuidanceRuntime:
         return self._runtime
+
+    @property
+    def registration_token(self) -> int:
+        return self._token
 
     @property
     def is_closed(self) -> bool:
@@ -587,6 +685,7 @@ class InvocationRecorder:
 
     def __enter__(self) -> InvocationRecorder:
         self._ensure_writable()
+        self._buffer.assert_retained(self._invocation_id, expected_token=self._token)
         return self
 
     def __exit__(
@@ -595,11 +694,14 @@ class InvocationRecorder:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        del exc_type, exc, tb
+        del exc, tb
         self._mark_closed()
+        if exc_type is None:
+            self._buffer.assert_retained(self._invocation_id, expected_token=self._token)
 
     async def __aenter__(self) -> InvocationRecorder:
         self._ensure_writable()
+        self._buffer.assert_retained(self._invocation_id, expected_token=self._token)
         return self
 
     async def __aexit__(
@@ -608,8 +710,10 @@ class InvocationRecorder:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        del exc_type, exc, tb
+        del exc, tb
         self._mark_closed()
+        if exc_type is None:
+            self._buffer.assert_retained(self._invocation_id, expected_token=self._token)
 
     def inject_system_prompt(
         self,
@@ -655,7 +759,12 @@ class InvocationRecorder:
             timestamp=time.time(),
             tool_calls=({"name": self._runtime.sanitize_text(name), "args": sanitized_args},),
         )
-        self._buffer.append_event(self._invocation_id, event, require_present=True)
+        self._buffer.append_event(
+            self._invocation_id,
+            event,
+            require_present=True,
+            expected_token=self._token,
+        )
 
     def record_tool_result(
         self,
@@ -694,7 +803,12 @@ class InvocationRecorder:
                 },
             ),
         )
-        self._buffer.append_event(self._invocation_id, event, require_present=True)
+        self._buffer.append_event(
+            self._invocation_id,
+            event,
+            require_present=True,
+            expected_token=self._token,
+        )
 
     def record_tool_error(
         self,
@@ -723,7 +837,12 @@ class InvocationRecorder:
                 },
             ),
         )
-        self._buffer.append_event(self._invocation_id, event, require_present=True)
+        self._buffer.append_event(
+            self._invocation_id,
+            event,
+            require_present=True,
+            expected_token=self._token,
+        )
 
     def record_audit_event(self, event: Any) -> None:
         """Normalize, validate invocation_id, sanitize keys & values, and buffer audit event."""
@@ -734,7 +853,12 @@ class InvocationRecorder:
             extra_denylist=self._runtime.extra_denylist,
             stamp_invocation_id=True,
         )
-        self._buffer.append_audit_event(self._invocation_id, normalized, require_present=True)
+        self._buffer.append_audit_event(
+            self._invocation_id,
+            normalized,
+            require_present=True,
+            expected_token=self._token,
+        )
 
     def record_final_response(
         self,
@@ -753,9 +877,14 @@ class InvocationRecorder:
             text_parts=(self._runtime.sanitize_text(text),),
             is_final_response=True,
         )
-        self._buffer.append_event(self._invocation_id, event, require_present=True)
+        self._buffer.append_event(
+            self._invocation_id,
+            event,
+            require_present=True,
+            expected_token=self._token,
+        )
 
-    def record_session_state(self, state: Mapping[str, Any] | None) -> None:
+    def record_session_state(self, state: Mapping[Any, Any] | None) -> None:
         """Perform read-only inspection of session state without ever writing to state."""
         self._ensure_writable()
         if state is None:
@@ -764,6 +893,7 @@ class InvocationRecorder:
                 observed_state_empty=None,
                 observed_keys=(),
                 require_present=True,
+                expected_token=self._token,
             )
             return
         if len(state) == 0:
@@ -772,14 +902,19 @@ class InvocationRecorder:
                 observed_state_empty=True,
                 observed_keys=(),
                 require_present=True,
+                expected_token=self._token,
             )
             return
-        sanitized_keys = tuple(sorted(self._runtime.sanitize_text(str(k)) for k in state))
+        sanitized_keys = sanitize_mapping_keys(
+            state.keys(),
+            extra_denylist=self._runtime.extra_denylist,
+        )
         self._buffer.record_session_state(
             self._invocation_id,
             observed_state_empty=False,
             observed_keys=sanitized_keys,
             require_present=True,
+            expected_token=self._token,
         )
 
     def to_case_record(
@@ -791,10 +926,12 @@ class InvocationRecorder:
         """Project buffered events into a frozen CaseRunRecord (allowed post-exit)."""
         effective_eval_id = eval_id or self._eval_id or self._invocation_id
         effective_params: Mapping[str, Any] = params if params is not None else self._params
-        return self._runtime.get_case_run_record(
+        return self._buffer.build_case_run_record(
             self._invocation_id,
             eval_id=effective_eval_id,
             params=effective_params,
+            require_present=True,
+            expected_token=self._token,
         )
 
     def to_invocation_trace(
@@ -805,12 +942,24 @@ class InvocationRecorder:
         defect_summary: str = "",
     ) -> InvocationTrace:
         """Build a frozen InvocationTrace from buffered runtime state (allowed post-exit)."""
-        effective_domain = domain if domain is not None else self._domain
-        return self._runtime.build_invocation_trace(
+        effective_domain = (
+            self._runtime.sanitize_text(domain) if domain is not None else self._domain
+        )
+        normalized_audits = tuple(
+            _normalize_audit_event_dict(
+                item,
+                invocation_id=self._invocation_id,
+                extra_denylist=self._runtime.extra_denylist,
+                stamp_invocation_id=True,
+            )
+            for item in audit_events
+        )
+        return self._buffer.build_invocation_trace(
             self._invocation_id,
             domain=effective_domain,
-            audit_events=audit_events,
-            defect_summary=defect_summary,
+            extra_audit_events=normalized_audits,
+            defect_summary=self._runtime.sanitize_text(defect_summary),
+            expected_token=self._token,
         )
 
     def save_trace(
@@ -821,12 +970,15 @@ class InvocationRecorder:
         defect_summary: str = "",
     ) -> Path:
         """Persist sanitized InvocationTrace to state/traces/<invocation_id>.json."""
-        effective_domain = domain if domain is not None else self._domain
-        return self._runtime.save_trace(
-            self._invocation_id,
-            domain=effective_domain,
+        trace = self.to_invocation_trace(
+            domain=domain,
             audit_events=audit_events,
             defect_summary=defect_summary,
+        )
+        return save_invocation_trace(
+            self._runtime.vault_root,
+            trace,
+            extra_denylist=self._runtime.extra_denylist,
         )
 
 
@@ -950,6 +1102,7 @@ class GuidanceRuntime:
                     guidance_block="",
                     verified_active_ids=None,
                     require_present=True,
+                    expected_token=recorder.registration_token,
                     overwrite_empty_prompt=True,
                 )
             return base_prompt, result
@@ -965,6 +1118,7 @@ class GuidanceRuntime:
                     guidance_block="",
                     verified_active_ids=verified_ids,
                     require_present=True,
+                    expected_token=recorder.registration_token,
                     overwrite_empty_prompt=True,
                 )
             return base_prompt, result
@@ -987,6 +1141,7 @@ class GuidanceRuntime:
                 guidance_block=self.sanitize_text(result.formatted_block),
                 verified_active_ids=verified_ids,
                 require_present=True,
+                expected_token=recorder.registration_token,
                 overwrite_empty_prompt=True,
             )
 
@@ -1013,7 +1168,7 @@ class GuidanceRuntime:
         sanitized_domain = self.sanitize_text(domain) if domain else "general"
         copied_params = copy.deepcopy(dict(params)) if params is not None else {}
 
-        self._buffer.register_invocation(
+        token = self._buffer.register_invocation(
             resolved_id,
             allow_existing=False,
             user_prompt=sanitized_prompt,
@@ -1026,6 +1181,7 @@ class GuidanceRuntime:
             self,
             self._buffer,
             resolved_id,
+            registration_token=token,
             user_prompt=user_prompt,
             agent_name=agent_name,
             domain=sanitized_domain,
@@ -1122,5 +1278,6 @@ __all__ = [
     "BoundedTraceBuffer",
     "GuidanceRuntime",
     "InvocationRecorder",
+    "sanitize_mapping_keys",
     "sanitize_mapping_value",
 ]

@@ -28,10 +28,11 @@ from guidevault.runtime import (
     DEFAULT_MAX_EVENTS_PER_INVOCATION,
     DEFAULT_MAX_INVOCATIONS,
     BoundedTraceBuffer,
+    sanitize_mapping_keys,
+    sanitize_mapping_value,
 )
 from guidevault.trace import (
     sanitize_trace_text,
-    sanitize_trace_value,
     save_invocation_trace,
 )
 from guidevault.vault import load_verified_active_cards
@@ -143,8 +144,8 @@ class GuidevaultAdkPlugin(BasePlugin):
         return sanitize_trace_text(text, extra_denylist=self._extra_denylist)
 
     def sanitize_value(self, value: Any, *, _depth: int = 0) -> Any:
-        """Recursively sanitize nested payloads for trace storage."""
-        return sanitize_trace_value(value, extra_denylist=self._extra_denylist, _depth=_depth)
+        """Recursively sanitize nested payloads (both mapping keys and values)."""
+        return sanitize_mapping_value(value, extra_denylist=self._extra_denylist, _depth=_depth)
 
     async def before_model_callback(
         self,
@@ -219,7 +220,7 @@ class GuidevaultAdkPlugin(BasePlugin):
                 if fn_call is not None:
                     tool_calls.append(
                         {
-                            "name": str(getattr(fn_call, "name", "")),
+                            "name": self.sanitize_text(str(getattr(fn_call, "name", ""))),
                             "args": self.sanitize_value(getattr(fn_call, "args", None) or {}),
                         }
                     )
@@ -228,7 +229,7 @@ class GuidevaultAdkPlugin(BasePlugin):
                 if fn_resp is not None:
                     tool_responses.append(
                         {
-                            "name": str(getattr(fn_resp, "name", "")),
+                            "name": self.sanitize_text(str(getattr(fn_resp, "name", ""))),
                             "response": self.sanitize_value(
                                 getattr(fn_resp, "response", None) or {}
                             ),
@@ -260,7 +261,10 @@ class GuidevaultAdkPlugin(BasePlugin):
             typed_state = cast(Mapping[Any, Any], raw_state)
             if len(typed_state) > 0:
                 observed_state_empty = False
-                observed_keys = tuple(sorted(self.sanitize_text(str(k)) for k in typed_state))
+                observed_keys = sanitize_mapping_keys(
+                    typed_state.keys(),
+                    extra_denylist=self._extra_denylist,
+                )
             else:
                 observed_state_empty = True
 
@@ -461,8 +465,10 @@ async def _run_adk_app_cases_async(
                             if fn_call is not None:
                                 tool_calls.append(
                                     {
-                                        "name": str(getattr(fn_call, "name", "")),
-                                        "args": sanitize_trace_value(
+                                        "name": sanitize_trace_text(
+                                            str(getattr(fn_call, "name", ""))
+                                        ),
+                                        "args": sanitize_mapping_value(
                                             getattr(fn_call, "args", None) or {}
                                         ),
                                     }
@@ -471,8 +477,10 @@ async def _run_adk_app_cases_async(
                             if fn_resp is not None:
                                 tool_responses.append(
                                     {
-                                        "name": str(getattr(fn_resp, "name", "")),
-                                        "response": sanitize_trace_value(
+                                        "name": sanitize_trace_text(
+                                            str(getattr(fn_resp, "name", ""))
+                                        ),
+                                        "response": sanitize_mapping_value(
                                             getattr(fn_resp, "response", None) or {}
                                         ),
                                     }
@@ -501,7 +509,7 @@ async def _run_adk_app_cases_async(
                 if isinstance(raw_state, Mapping):
                     typed_state = cast(Mapping[Any, Any], raw_state)
                     observed_state_empty = len(typed_state) == 0
-                    observed_keys = tuple(sorted(sanitize_trace_text(str(k)) for k in typed_state))
+                    observed_keys = sanitize_mapping_keys(typed_state.keys())
 
             injected_cards: tuple[InjectedCardRef, ...] = ()
             if gv_plugin is not None:
@@ -526,7 +534,7 @@ async def _run_adk_app_cases_async(
                         continue
                     item_inv = dumped.get("invocation_id")
                     if item_inv in (None, "", last_inv_id):
-                        audit_events.append(cast(dict[str, Any], sanitize_trace_value(dumped)))
+                        audit_events.append(cast(dict[str, Any], sanitize_mapping_value(dumped)))
 
             final_response = final_texts[-1] if final_texts else None
             records[case.eval_id] = CaseRunRecord(

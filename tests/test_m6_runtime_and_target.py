@@ -1253,3 +1253,406 @@ def test_target_eval_ordinary_error_continues_remaining_cases_and_cli_integratio
             card_ids=["card_m6_rev"],
             target_spec="_m6_cancelled_target:run_case",
         )
+
+
+# ---------------------------------------------------------------------------
+# 5. PR #19 Round-1 Astra Review Regressions (B1-B5, B7, N1-N2)
+# ---------------------------------------------------------------------------
+
+
+def test_r1_b1_invalid_run_id_with_output_path_stops_in_inert_step1(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault, _, _ = _setup_promoted_target_vault(tmp_path, with_oracle=True)
+    verify_calls = 0
+    pack_calls = 0
+    target_calls = 0
+
+    import guidevault.evaluator as eval_mod
+
+    orig_verify = eval_mod.load_verified_active_cards
+
+    def _spy_verify(vroot: Path | str) -> Any:
+        nonlocal verify_calls
+        verify_calls += 1
+        return orig_verify(vroot)
+
+    def _spy_pack_factory() -> DomainPack:
+        nonlocal pack_calls
+        pack_calls += 1
+        return DomainPack(
+            name="m6pack",
+            domain="m6pack",
+            invariant_checkers={},
+            oracle_runners={"m6pack.region_oracle": _ParameterizedOracle()},
+            sweep_profiles={},
+        )
+
+    def _spy_target(case: CompiledEvalCaseSpec, runtime: GuidanceRuntime) -> CaseRunRecord:
+        nonlocal target_calls
+        target_calls += 1
+        return runtime.record(eval_id=case.eval_id).to_case_record()
+
+    monkeypatch.setattr(eval_mod, "load_verified_active_cards", _spy_verify)
+    _register_ephemeral_module(monkeypatch, "_b1_pack_mod", {"get_pack": _spy_pack_factory})
+    _register_ephemeral_module(monkeypatch, "_b1_target_mod", {"run_case": _spy_target})
+
+    reg = DomainPackRegistry(discover=False)
+    reg._entry_points["m6pack"] = EntryPoint(  # type: ignore[attr-defined]
+        name="m6pack",
+        value="_b1_pack_mod:get_pack",
+        group=DomainPackRegistry.ENTRY_POINT_GROUP,
+    )
+
+    for bad_run_id in ("../bad", " padded_id "):
+        with pytest.raises(PathFenceViolationError) as exc_info:
+            evaluate_vault_checks(
+                vault,
+                card_ids=["card_m6_rev"],
+                target_spec="_b1_target_mod:run_case",
+                registry=reg,
+                output_path="state/result.json",
+                run_id=bad_run_id,
+            )
+        assert exc_info.value.code == "PATH_FENCE_VIOLATION"
+
+    assert verify_calls == 0
+    assert pack_calls == 0
+    assert target_calls == 0
+
+
+def test_r1_b2_evicted_popped_and_cleared_recorders_cannot_attach_to_reused_id(
+    tmp_path: Path,
+) -> None:
+    vault, _, _ = _setup_two_card_vault(tmp_path)
+    rt = GuidanceRuntime(vault, max_invocations=1)
+
+    # 1. Capacity=1 FIFO eviction + ID reuse: closed stale read raises TraceNotFoundError
+    with rt.record("same", eval_id="old", params={"region": "EMEA"}) as old:
+        old.record_final_response("first")
+    rt.record("other")
+    new = rt.record("same", eval_id="new", params={"region": "APAC"})
+    new.record_final_response("second")
+
+    for op in (
+        lambda: old.to_case_record(),
+        lambda: old.to_invocation_trace(),
+        lambda: old.save_trace(),
+    ):
+        with pytest.raises(TraceNotFoundError):
+            op()
+
+    # Public runtime ID-based lookup still resolves the active replacement cleanly
+    assert rt.get_case_run_record("same").eval_id == "new"
+    assert rt.get_case_run_record("same").final_response == "second"
+
+    # 2. Capacity=1 FIFO eviction + ID reuse: open stale write raises TraceNotFoundError
+    rt.clear()
+    stale_open = rt.record("same", eval_id="stale_open")
+    rt.record("other")
+    replacement = rt.record("same", eval_id="replacement")
+    replacement.record_final_response("replacement answer")
+
+    for write_op in (
+        lambda: stale_open.record_final_response("stale write"),
+        lambda: stale_open.record_tool_call("t", {}),
+        lambda: stale_open.record_tool_result("t", {}),
+        lambda: stale_open.record_tool_error("t", "err"),
+        lambda: stale_open.record_audit_event({"verdict": "allow"}),
+        lambda: stale_open.record_session_state({}),
+        lambda: stale_open.inject_system_prompt("Base", "net revenue"),
+        lambda: rt.inject_system_prompt("Base", "net revenue", recorder=stale_open),
+    ):
+        with pytest.raises(TraceNotFoundError):
+            write_op()
+
+    assert replacement.to_case_record().final_response == "replacement answer"
+
+    # 3. Reuse after pop_trace()
+    rt.clear()
+    with rt.record("reused_pop", eval_id="pop_old") as pop_old:
+        pop_old.record_final_response("before pop")
+    rt.pop_trace("reused_pop")
+    with rt.record("reused_pop", eval_id="pop_new") as pop_new:
+        pop_new.record_final_response("after pop")
+    with pytest.raises(TraceNotFoundError):
+        pop_old.to_case_record()
+    assert pop_new.to_case_record().final_response == "after pop"
+
+    # 4. Reuse after clear()
+    rt.clear()
+    with rt.record("reused_pop", eval_id="after_clear") as after_clear:
+        after_clear.record_final_response("fresh after clear")
+    with pytest.raises(TraceNotFoundError):
+        pop_new.to_case_record()
+    assert after_clear.to_case_record().final_response == "fresh after clear"
+
+
+def test_r1_b3_returned_case_run_record_instances_are_detached_and_revalidated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault, _, reg = _setup_promoted_target_vault(tmp_path, with_oracle=False)
+
+    def _build_valid(case: CompiledEvalCaseSpec, rt: GuidanceRuntime) -> CaseRunRecord:
+        with rt.record(eval_id=case.eval_id) as rec:
+            rec.inject_system_prompt("", case.user_prompt)
+            rec.record_session_state({})
+            rec.record_final_response("net revenue")
+            rec.record_audit_event({"kind": "done"})
+        return rec.to_case_record()
+
+    # 1. Mutated nested audit_events[0]["invocation_id"] on EMEA only -> 1 ERROR, APAC passes
+    def _mutated_audit_target(case: CompiledEvalCaseSpec, rt: GuidanceRuntime) -> CaseRunRecord:
+        rec = _build_valid(case, rt)
+        if case.slice_id == "emea":
+            rec.audit_events[0]["invocation_id"] = "different"
+        return rec
+
+    # 2. model_copy(update={"invocation_id": None}) on EMEA only -> 1 ERROR, APAC passes
+    def _invalid_copy_target(case: CompiledEvalCaseSpec, rt: GuidanceRuntime) -> CaseRunRecord:
+        rec = _build_valid(case, rt)
+        if case.slice_id == "emea":
+            return rec.model_copy(update={"invocation_id": None})
+        return rec
+
+    _register_ephemeral_module(
+        monkeypatch,
+        "_b3_targets",
+        {
+            "mutated_audit": _mutated_audit_target,
+            "invalid_copy": _invalid_copy_target,
+        },
+    )
+
+    for attr in ("mutated_audit", "invalid_copy"):
+        report = evaluate_vault_checks(
+            vault,
+            card_ids=["card_m6_rev"],
+            target_spec=f"_b3_targets:{attr}",
+            registry=reg,
+        )
+        assert report.exit_code is EvalExitCode.ERROR, (attr, report)
+        assert report.errored == 1, (attr, report)
+        assert report.passed == 3, (attr, report)
+        err_rows = [r for r in report.results if r.verdict is CheckVerdict.ERROR]
+        assert len(err_rows) == 1
+        assert err_rows[0].eval_id == "card_m6_rev__emea"
+        assert err_rows[0].check_id == "target_execution"
+
+
+def test_r1_b4_target_resolution_and_validation_diagnostics_omit_secrets_and_raw_inputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault, _, _ = _setup_promoted_target_vault(tmp_path, with_oracle=False)
+    sample_tok = "sk" + "-" + ("Q" * 24)
+
+    # 1. Module import raising a synthetic token-shaped string -> absent from stderr
+    bad_mod_dir = tmp_path / "b4_mods"
+    bad_mod_dir.mkdir()
+    (bad_mod_dir / "_b4_exploding_mod.py").write_text(
+        f"raise ValueError({sample_tok!r})\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "path", [str(bad_mod_dir), *sys.path])
+
+    rc_import = cli_main(["eval", "--vault", str(vault), "--target", "_b4_exploding_mod:run_case"])
+    err_import = capsys.readouterr().err
+    assert rc_import == int(EvalExitCode.ERROR)
+    assert sample_tok not in err_import
+    assert "[REDACTED]" in err_import
+
+    # 2. Malformed secret-shaped specifiers -> absent from stderr (both with & without ':')
+    for bad_target in (f"bad_spec_{sample_tok}", f"{sample_tok}:run_case"):
+        rc_spec = cli_main(["eval", "--vault", str(vault), "--target", bad_target])
+        err_spec = capsys.readouterr().err
+        assert rc_spec == int(EvalExitCode.ERROR)
+        assert sample_tok not in err_spec
+
+    # 3. Custom runtime denylist term on direct run_target_eval resolution failure -> redacted
+    custom_rt = GuidanceRuntime(vault, extra_denylist=("custom_b4_secret",))
+    with pytest.raises(EvalRuntimeError) as exc_info:
+        run_target_eval(vault, "bad_custom_b4_secret_mod:fn", [], runtime=custom_rt)
+    assert "custom_b4_secret" not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+
+    # 4. Invalid mapping with extra api_key="fixture_only_value" -> absent from BOTH stderr & JSON
+    def _extra_api_key_target(case: CompiledEvalCaseSpec, rt: GuidanceRuntime) -> dict[str, Any]:
+        with rt.record(eval_id=case.eval_id) as rec:
+            rec.inject_system_prompt("", case.user_prompt)
+            rec.record_session_state({})
+            rec.record_final_response("net revenue")
+        payload = dict(rec.to_case_record().model_dump())
+        payload["api_key"] = "fixture_only_value"
+        return payload
+
+    _register_ephemeral_module(
+        monkeypatch,
+        "_b4_mapping_mod",
+        {"run_case": _extra_api_key_target},
+    )
+    rc_map = cli_main(
+        [
+            "eval",
+            "--vault",
+            str(vault),
+            "--target",
+            "_b4_mapping_mod:run_case",
+            "--run-id",
+            "b4_invalid_map",
+        ]
+    )
+    err_map = capsys.readouterr().err
+    saved_report = (vault / "state" / "reports" / "b4_invalid_map.json").read_text(encoding="utf-8")
+    assert rc_map == int(EvalExitCode.ERROR)
+    assert "fixture_only_value" not in err_map
+    assert "fixture_only_value" not in saved_report
+    assert "api_key" in saved_report
+    assert "extra_forbidden" in saved_report
+
+
+def test_r1_b5_session_state_key_collision_disambiguation_and_repeat_stability(
+    tmp_path: Path,
+) -> None:
+    vault = init_vault(tmp_path / "vault")
+    rt = GuidanceRuntime(vault)
+
+    # 1. Two email-shaped keys disambiguate to [REDACTED] and [REDACTED]_2
+    with rt.record("inv_b5_emails") as rec_emails:
+        rec_emails.record_session_state({"a@example.org": 1, "b@example.org": 2})
+        # Repeated identical snapshot keeps stable keys without inflating suffixes
+        rec_emails.record_session_state({"a@example.org": 1, "b@example.org": 2})
+
+    assert rec_emails.to_case_record().session_state_keys == ("[REDACTED]", "[REDACTED]_2")
+    saved_emails = json.loads(rec_emails.save_trace().read_text(encoding="utf-8"))
+    assert saved_emails["session_state_keys"] == ["[REDACTED]", "[REDACTED]_2"]
+
+    # 2. Integer 1 and string "1" disambiguate to "1" and "1_2"
+    with rt.record("inv_b5_int_str") as rec_num:
+        rec_num.record_session_state({1: "a", "1": "b"})
+        rec_num.record_session_state({1: "a", "1": "b"})
+
+    assert rec_num.to_case_record().session_state_keys == ("1", "1_2")
+
+
+def test_r1_b7_colliding_eval_ids_fail_closed_and_duplicate_card_ids_deduplicated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault, _, reg = _setup_promoted_target_vault(tmp_path / "dup", with_oracle=False)
+
+    # 1. Duplicate card_ids=["card_m6_rev", "card_m6_rev"] -> 2 calls, 2 error rows (not 8)
+    fail_calls = 0
+
+    def _always_fail(case: CompiledEvalCaseSpec, rt: GuidanceRuntime) -> CaseRunRecord:
+        nonlocal fail_calls
+        del case, rt
+        fail_calls += 1
+        raise ValueError("ordinary")
+
+    _register_ephemeral_module(monkeypatch, "_b7_fail_mod", {"run_case": _always_fail})
+    dup_report = evaluate_vault_checks(
+        vault,
+        card_ids=["card_m6_rev", "card_m6_rev"],
+        target_spec="_b7_fail_mod:run_case",
+        registry=reg,
+    )
+    assert fail_calls == 2
+    assert dup_report.errored == 2
+    assert len(dup_report.results) == 2
+
+    # 2. Two promoted cards alpha (beta__gamma) and alpha__beta (gamma) collide on
+    # alpha__beta__gamma
+    col_vault, _, col_reg = _setup_promoted_target_vault(tmp_path / "col", with_oracle=False)
+    template = (col_vault / "inbox" / "processed" / "rev_m6.md").read_text(encoding="utf-8")
+    for card, sid, region in (
+        ("alpha", "beta__gamma", "EMEA"),
+        ("alpha__beta", "gamma", "APAC"),
+    ):
+        note = col_vault / "inbox" / f"{card}.md"
+        note.write_text(
+            template.replace("card_m6_rev", card)
+            .replace("inv_m6_seed", f"inv_{card}")
+            .replace("sweep_profile: regions", f"sweep_profile: {card}"),
+            encoding="utf-8",
+        )
+        (col_vault / "world" / "sweeps" / f"{card}.yaml").write_text(
+            f"name: {card}\nslices:\n  - slice_id: {sid}\n    params:\n      region: {region}\n",
+            encoding="utf-8",
+        )
+        promote_review_note(col_vault, note, approved_by="alice", registry=col_reg)
+
+    collision_calls = 0
+
+    def _collision_target(case: CompiledEvalCaseSpec, rt: GuidanceRuntime) -> CaseRunRecord:
+        nonlocal collision_calls
+        collision_calls += 1
+        return rt.record(eval_id=case.eval_id).to_case_record()
+
+    _register_ephemeral_module(monkeypatch, "_b7_col_mod", {"run_case": _collision_target})
+
+    with pytest.raises(EvalRuntimeError, match="alpha__beta__gamma"):
+        evaluate_vault_checks(
+            col_vault,
+            card_ids=["alpha", "alpha__beta"],
+            target_spec="_b7_col_mod:run_case",
+            registry=col_reg,
+        )
+    assert collision_calls == 0
+
+    # Direct run_target_eval also rejects colliding eval_ids BEFORE target invocation
+    from guidevault.compiler import load_checks_spec
+
+    checks_pair = [
+        load_checks_spec(col_vault, "alpha"),
+        load_checks_spec(col_vault, "alpha__beta"),
+    ]
+    with pytest.raises(EvalRuntimeError, match="alpha__beta__gamma"):
+        run_target_eval(col_vault, "_b7_col_mod:run_case", checks_pair)
+    assert collision_calls == 0
+
+
+def test_r1_n1_audit_events_bounded_by_max_events_per_invocation(tmp_path: Path) -> None:
+    vault = init_vault(tmp_path / "vault")
+    rt = GuidanceRuntime(vault, max_events_per_invocation=1)
+    with rt.record("bounded") as rec:
+        for i in range(5):
+            rec.record_final_response(str(i))
+            rec.record_audit_event({"index": i})
+
+    trace = rec.to_invocation_trace()
+    assert len(trace.events) == 1
+    assert len(trace.audit_events) == 1
+    assert trace.events[0].text_parts == ("4",)
+    assert trace.audit_events[0]["index"] == 4
+
+
+def test_r1_n2_unprintable_target_exception_becomes_structured_error_row(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault, _, reg = _setup_promoted_target_vault(tmp_path, with_oracle=False)
+
+    class _Unprintable(Exception):
+        def __str__(self) -> str:
+            raise TypeError("no error formatting")
+
+    def _unprintable_target(case: CompiledEvalCaseSpec, rt: GuidanceRuntime) -> CaseRunRecord:
+        del case, rt
+        raise _Unprintable()
+
+    _register_ephemeral_module(monkeypatch, "_n2_mod", {"run_case": _unprintable_target})
+
+    report = evaluate_vault_checks(
+        vault,
+        card_ids=["card_m6_rev"],
+        target_spec="_n2_mod:run_case",
+        registry=reg,
+    )
+    assert report.exit_code is EvalExitCode.ERROR
+    assert report.errored == 2
+    assert all(r.check_id == "target_execution" for r in report.results)
+    assert all("_Unprintable" in r.message for r in report.results)

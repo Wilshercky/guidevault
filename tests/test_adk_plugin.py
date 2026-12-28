@@ -542,3 +542,36 @@ async def test_m6_adk_plugin_premarked_prompt_preserves_legacy_v01x_behavior_and
     assert [ref.card_id for ref in plugin.get_injected_cards("inv_adk_premarked_fresh")] == [
         "card_net_revenue"
     ]
+
+
+async def test_r1_b6_adk_plugin_key_and_value_redaction_and_zero_pii_lint_violations(
+    tmp_path: Path,
+) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from guidevault.lint import lint_vault
+
+    vault, _ = _setup_approved_vault(tmp_path)
+    plugin = GuidevaultAdkPlugin(vault_root=vault)
+    state_payload: dict[str, Any] = {"a@example.org": 1, "b@example.org": 2}
+    part = SimpleNamespace(function_call=SimpleNamespace(name="n", args=state_payload))
+    inv_ctx = SimpleNamespace(
+        invocation_id="i",
+        session=SimpleNamespace(state=state_payload),
+    )
+    ev = SimpleNamespace(content=SimpleNamespace(parts=[part]))
+    await plugin.on_event_callback(invocation_context=cast(Any, inv_ctx), event=cast(Any, ev))
+
+    saved_path = plugin.save_trace("i", audit_events=[state_payload])
+    saved_json = json.loads(saved_path.read_text(encoding="utf-8"))
+    assert saved_json["events"][0]["tool_calls"][0]["args"] == {
+        "[REDACTED]": 1,
+        "[REDACTED]_2": 2,
+    }
+    assert saved_json["audit_events"] == [{"[REDACTED]": 1, "[REDACTED]_2": 2}]
+    assert saved_json["session_state_keys"] == ["[REDACTED]", "[REDACTED]_2"]
+
+    lint_report = lint_vault(vault)
+    assert lint_report.ok, lint_report.violations
+    assert not any("pii-email" in v.message for v in lint_report.violations), lint_report.violations

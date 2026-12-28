@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from guidevault.compiler import (
     atomic_write_text,
@@ -179,36 +179,106 @@ def run_adk_app_eval(
     return _adapter_run_adk_app_eval(app_spec, checks_list)
 
 
-def _load_target_callable(target_spec: str) -> Callable[..., Any]:
+def _safe_exception_message(exc: BaseException) -> str:
+    """Format an exception message safely even if exc.__str__() itself raises."""
+    try:
+        return str(exc)
+    except Exception:
+        return f"{type(exc).__name__}: <unprintable exception>"
+
+
+def _format_safe_validation_error(
+    exc: ValidationError,
+    *,
+    extra_denylist: Sequence[str] = (),
+) -> str:
+    """Format ValidationError using strictly sanitized field paths and safe error categories."""
+    parts: list[str] = []
+    for err in exc.errors(include_url=False, include_context=False, include_input=False):
+        loc_items = [
+            sanitize_trace_text(str(seg), extra_denylist=extra_denylist)
+            for seg in err.get("loc", ())
+        ]
+        loc_str = ".".join(loc_items) if loc_items else "<root>"
+        err_type = sanitize_trace_text(
+            str(err.get("type", "validation_error")),
+            extra_denylist=extra_denylist,
+        )
+        parts.append(f"{loc_str} ({err_type})")
+    if not parts:
+        return "validation_error"
+    return "; ".join(parts)
+
+
+def _detach_value(val: Any) -> Any:
+    """Recursively detach Pydantic models and containers into fresh plain Python structures."""
+    if isinstance(val, BaseModel):
+        detached: dict[str, Any] = {}
+        for field_name in type(val).model_fields:
+            detached[field_name] = _detach_value(getattr(val, field_name))
+        extras = getattr(val, "__pydantic_extra__", None)
+        if isinstance(extras, Mapping):
+            for extra_k, extra_v in cast(Mapping[Any, Any], extras).items():
+                detached[str(extra_k)] = _detach_value(extra_v)
+        return detached
+    if isinstance(val, Mapping):
+        return {copy.deepcopy(k): _detach_value(v) for k, v in cast(Mapping[Any, Any], val).items()}
+    if isinstance(val, (list, tuple)):
+        return [_detach_value(item) for item in cast(Sequence[Any], val)]
+    return copy.deepcopy(val)
+
+
+def _validate_unique_sweep_eval_ids(checks_list: Sequence[ChecksSpec]) -> None:
+    """Fail closed if any two compiled cases across checks_list collide on the same eval_id."""
+    seen: dict[str, str] = {}
+    for checks in checks_list:
+        for case in checks.cases:
+            prior_card = seen.get(case.eval_id)
+            if prior_card is not None:
+                raise EvalRuntimeError(
+                    f"Colliding compiled eval_id {case.eval_id!r} shared by cards "
+                    f"{prior_card!r} and {checks.card_id!r}; refusing ambiguous evaluation."
+                )
+            seen[case.eval_id] = checks.card_id
+
+
+def _load_target_callable(
+    target_spec: str,
+    *,
+    extra_denylist: Sequence[str] = (),
+) -> Callable[..., Any]:
     """Resolve '<pkg.mod:attr>' to a Python callable or fail closed with EvalRuntimeError."""
     if ":" not in target_spec:
-        raise EvalRuntimeError(
-            f"Invalid --target specifier {target_spec!r}: expected '<module.path>:<callable>'."
-        )
+        raise EvalRuntimeError("Invalid --target specifier: expected '<module.path>:<callable>'.")
     mod_name, attr_path = target_spec.split(":", maxsplit=1)
     mod_name = mod_name.strip()
     attr_path = attr_path.strip()
     if not mod_name or not attr_path:
         raise EvalRuntimeError(
-            f"Invalid --target specifier {target_spec!r}: module and attribute must be non-empty."
+            "Invalid --target specifier: module and attribute must be non-empty."
         )
 
+    redacted_spec = sanitize_trace_text(target_spec, extra_denylist=extra_denylist)
     try:
         obj: Any = importlib.import_module(mod_name)
         for part in attr_path.split("."):
             if not part:
-                raise EvalRuntimeError(
-                    f"Invalid --target specifier {target_spec!r}: empty attribute segment."
-                )
+                raise EvalRuntimeError("Invalid --target specifier: empty attribute segment.")
             obj = getattr(obj, part)
-    except (GuidevaultError, asyncio.CancelledError, KeyboardInterrupt):
+    except (GuidevaultError, asyncio.CancelledError, KeyboardInterrupt, SystemExit):
         raise
     except Exception as exc:
-        raise EvalRuntimeError(f"Unable to load target callable {target_spec!r}: {exc}") from exc
+        safe_exc = sanitize_trace_text(
+            _safe_exception_message(exc),
+            extra_denylist=extra_denylist,
+        )
+        raise EvalRuntimeError(
+            f"Unable to load target callable {redacted_spec!r}: {safe_exc}"
+        ) from None
 
     if not callable(obj):
         raise EvalRuntimeError(
-            f"--target {target_spec!r} resolved to non-callable object of type "
+            f"--target {redacted_spec!r} resolved to non-callable object of type "
             f"{type(obj).__name__!r}."
         )
     return cast(Callable[..., Any], obj)
@@ -235,25 +305,33 @@ def _validate_target_case_result(
     *,
     case: CompiledEvalCaseSpec,
     raw_result: Any,
+    extra_denylist: Sequence[str] = (),
 ) -> CaseRunRecord:
-    """Validate target return value and project canonical deep-copied case.params."""
-    record: CaseRunRecord
+    """Detach, revalidate target return value, and project canonical deep-copied case.params."""
+    detached_payload: dict[str, Any]
     if isinstance(raw_result, CaseRunRecord):
-        record = raw_result
+        detached_payload = cast(dict[str, Any], _detach_value(raw_result))
     elif isinstance(raw_result, Mapping):
-        try:
-            record = CaseRunRecord.model_validate(dict(cast(Mapping[Any, Any], raw_result)))
-        except ValidationError as exc:
-            raise ValueError(f"Target returned invalid CaseRunRecord mapping: {exc}") from exc
+        detached_payload = cast(
+            dict[str, Any],
+            _detach_value(dict(cast(Mapping[Any, Any], raw_result))),
+        )
     else:
         raise TypeError(
             f"Target returned unsupported type {type(raw_result).__name__!r}; "
             "expected CaseRunRecord or Mapping."
         )
 
+    try:
+        record = CaseRunRecord.model_validate(detached_payload)
+    except ValidationError as exc:
+        safe_details = _format_safe_validation_error(exc, extra_denylist=extra_denylist)
+        raise ValueError(f"Target returned invalid CaseRunRecord: {safe_details}") from None
+
     if record.eval_id != case.eval_id:
+        safe_eval_id = sanitize_trace_text(record.eval_id, extra_denylist=extra_denylist)
         raise ValueError(
-            f"Target returned mismatched eval_id {record.eval_id!r}, expected {case.eval_id!r}."
+            f"Target returned mismatched eval_id {safe_eval_id!r}, expected {case.eval_id!r}."
         )
 
     if record.params:
@@ -296,8 +374,14 @@ def run_target_eval(
     # Mandatory fail-closed SHA-256 verification BEFORE importing or calling target_spec.
     load_verified_active_cards(root_resolved)
 
-    target_fn = _load_target_callable(target_spec)
+    # Reject cross-card eval_id collisions BEFORE importing or calling target_spec.
+    _validate_unique_sweep_eval_ids(checks_list)
+
     active_runtime = runtime if runtime is not None else GuidanceRuntime(vault_root=root_resolved)
+    target_fn = _load_target_callable(
+        target_spec,
+        extra_denylist=active_runtime.extra_denylist,
+    )
 
     records: dict[str, CaseRunRecord] = {}
     error_results: list[CheckResult] = []
@@ -327,10 +411,21 @@ def run_target_eval(
                     canonical_record = _validate_target_case_result(
                         case=case,
                         raw_result=raw_result,
+                        extra_denylist=active_runtime.extra_denylist,
                     )
-                except (TamperOrUnapprovedError, asyncio.CancelledError, KeyboardInterrupt):
+                except (
+                    TamperOrUnapprovedError,
+                    asyncio.CancelledError,
+                    KeyboardInterrupt,
+                    SystemExit,
+                ):
                     raise
                 except Exception as exc:
+                    safe_msg = sanitize_trace_text(
+                        f"Target execution failed for {case.eval_id!r}: "
+                        f"{_safe_exception_message(exc)}",
+                        extra_denylist=active_runtime.extra_denylist,
+                    )
                     error_results.append(
                         CheckResult(
                             card_id=checks.card_id,
@@ -338,10 +433,7 @@ def run_target_eval(
                             check_id="target_execution",
                             kind="core.target_execution",
                             verdict=CheckVerdict.ERROR,
-                            message=sanitize_trace_text(
-                                f"Target execution failed for {case.eval_id!r}: {exc}",
-                                extra_denylist=active_runtime.extra_denylist,
-                            ),
+                            message=safe_msg,
                         )
                     )
                     continue
@@ -574,11 +666,26 @@ def _check_output_not_protected(rel_posix: str) -> None:
             )
 
 
+def _validate_raw_run_id(run_id: str) -> str:
+    """Enforce exact raw-input equality for run_id and raise PathFenceViolationError."""
+    if not isinstance(run_id, str):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise PathFenceViolationError("Path fence violation: run_id must be a string.")
+    try:
+        validated = validate_safe_identifier(run_id, "run_id")
+    except ValueError as exc:
+        raise PathFenceViolationError(f"Path fence violation: {exc}") from exc
+    if run_id != validated:
+        raise PathFenceViolationError(
+            "Path fence violation: run_id must not contain leading or trailing whitespace."
+        )
+    return validated
+
+
 def _resolve_fenced_output_path(
     vault_root: Path,
     *,
     output_path: Path | str | None,
-    run_id: str | None,
+    validated_run_id: str | None,
 ) -> Path | None:
     root_resolved = vault_root.resolve()
     if output_path is not None:
@@ -602,12 +709,8 @@ def _resolve_fenced_output_path(
             )
         return validated
 
-    if run_id is not None:
-        try:
-            safe_run_id = validate_safe_identifier(run_id, "run_id")
-        except ValueError as exc:
-            raise PathFenceViolationError(f"Path fence violation: {exc}") from exc
-        rel = PurePosixPath("state", "reports", f"{safe_run_id}.json").as_posix()
+    if validated_run_id is not None:
+        rel = PurePosixPath("state", "reports", f"{validated_run_id}.json").as_posix()
         return validate_review_note_relpath_on_disk(
             root_resolved,
             rel,
@@ -649,11 +752,12 @@ def evaluate_vault_checks(
     if not root_resolved.is_dir():
         raise EvalRuntimeError(f"Vault root directory does not exist: {root_resolved}")
 
-    # Step 1: Validate output path fence upfront before running any verification or cases
+    # Step 1: Validate run_id (always, even when output_path is set) and output path fence
+    validated_run_id = _validate_raw_run_id(run_id) if run_id is not None else None
     resolved_report_path = _resolve_fenced_output_path(
         root_resolved,
         output_path=output_path,
-        run_id=run_id,
+        validated_run_id=validated_run_id,
     )
 
     # Step 2 (--target): Mandatory SHA-256 verification BEFORE freshness checks,
@@ -661,7 +765,9 @@ def evaluate_vault_checks(
     if target_spec is not None:
         load_verified_active_cards(root_resolved)
 
-    target_ids = tuple(card_ids) if card_ids else list_compiled_card_ids(root_resolved)
+    target_ids = (
+        tuple(dict.fromkeys(card_ids)) if card_ids else list_compiled_card_ids(root_resolved)
+    )
     if not target_ids:
         raise EvalRuntimeError("No compiled evalsets/*.checks.json files found to evaluate.")
 
@@ -673,6 +779,8 @@ def evaluate_vault_checks(
         verify_checks_spec_freshness(root_resolved, checks)
         evaluator.prevalidate_checks(checks)
         checks_list.append(checks)
+
+    _validate_unique_sweep_eval_ids(checks_list)
 
     driver: Literal["traces", "app", "target"]
     all_results: list[CheckResult] = []
@@ -723,8 +831,8 @@ def evaluate_vault_checks(
     exit_code = compute_exit_code(ordered_results)
 
     effective_run_id = (
-        validate_safe_identifier(run_id, "run_id")
-        if run_id is not None
+        validated_run_id
+        if validated_run_id is not None
         else f"eval_{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
     )
     report = EvalReport(
