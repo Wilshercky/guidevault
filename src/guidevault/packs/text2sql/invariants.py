@@ -1449,32 +1449,74 @@ class _OuterProjectionInfo:
     body_sql: str
 
 
-def _extract_outer_projections(select: exp.Select) -> tuple[list[_OuterProjectionInfo], bool]:
-    """Return normalized outer projection metadata and whether SELECT includes a wildcard."""
+@dataclass(frozen=True, slots=True)
+class _OuterWildcardInfo:
+    """Wildcard metadata for an outer SELECT list (bare `*` and qualified `tbl.*`)."""
+
+    has_bare_star: bool
+    qualified_star_tables: frozenset[str]
+
+
+def _normalize_expr_sql_preserve_literals(expr: exp.Expr) -> str:
+    """Render an expression with case-insensitive identifiers while preserving literal case."""
+    cloned = _unwrap_paren(expr.copy())
+    for node in cloned.walk():
+        if isinstance(node, exp.Identifier):
+            node.set("this", node.name.lower())
+            node.set("quoted", False)
+        elif isinstance(node, exp.Anonymous) and isinstance(node.this, str):
+            node.set("this", node.this.lower())
+    return cloned.sql(dialect="sqlite")
+
+
+def _extract_outer_projections(
+    select: exp.Select,
+) -> tuple[list[_OuterProjectionInfo], _OuterWildcardInfo]:
+    """Return normalized outer projection metadata and wildcard info for an outer SELECT."""
     projections: list[_OuterProjectionInfo] = []
-    has_star = False
+    has_bare_star = False
+    qualified_star_tables: set[str] = set()
+
     for proj in select.expressions:
         if isinstance(proj, exp.Star):
-            has_star = True
+            has_bare_star = True
             projections.append(
                 _OuterProjectionInfo(
                     output_name=None,
                     is_direct_column=False,
                     proj_table=None,
                     proj_col=None,
-                    body_sql=proj.sql("sqlite").lower(),
+                    body_sql=_normalize_expr_sql_preserve_literals(proj),
                 )
             )
             continue
 
-        output_name: str | None = None
-        if isinstance(proj, exp.Alias) and proj.alias:
-            output_name = proj.alias.lower()
-        elif isinstance(proj, exp.Column) and proj.name:
-            output_name = proj.name.lower()
+        if isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star):
+            star_tbl = proj.table.lower() if proj.table else ""
+            if star_tbl:
+                qualified_star_tables.add(star_tbl)
+            else:
+                has_bare_star = True
+            projections.append(
+                _OuterProjectionInfo(
+                    output_name=None,
+                    is_direct_column=False,
+                    proj_table=None,
+                    proj_col=None,
+                    body_sql=_normalize_expr_sql_preserve_literals(proj),
+                )
+            )
+            continue
 
         raw_body = proj.this if isinstance(proj, exp.Alias) else proj
         body = _unwrap_paren(raw_body) if isinstance(raw_body, exp.Expr) else None
+
+        output_name: str | None = None
+        if isinstance(proj, exp.Alias) and proj.alias:
+            output_name = proj.alias.lower()
+        elif isinstance(body, exp.Column) and body.name:
+            output_name = body.name.lower()
+
         if isinstance(body, exp.Column) and body.name:
             proj_table = body.table.lower() if body.table else None
             proj_col = body.name.lower()
@@ -1490,10 +1532,17 @@ def _extract_outer_projections(select: exp.Select) -> tuple[list[_OuterProjectio
                 is_direct_column=is_direct_col,
                 proj_table=proj_table,
                 proj_col=proj_col,
-                body_sql=body.sql("sqlite").lower() if isinstance(body, exp.Expr) else "",
+                body_sql=(
+                    _normalize_expr_sql_preserve_literals(body)
+                    if isinstance(body, exp.Expr)
+                    else ""
+                ),
             )
         )
-    return projections, has_star
+    return projections, _OuterWildcardInfo(
+        has_bare_star=has_bare_star,
+        qualified_star_tables=frozenset(qualified_star_tables),
+    )
 
 
 def _resolve_order_expr_output_names(
@@ -1521,7 +1570,7 @@ def _resolve_order_expr_output_names(
     if target_select is None:
         return set()
 
-    projections, has_star = _extract_outer_projections(target_select)
+    projections, wildcards = _extract_outer_projections(target_select)
 
     # 1. Positional ordinal (1..M)
     if (
@@ -1544,6 +1593,10 @@ def _resolve_order_expr_output_names(
         if alias:
             sole_source_alias = alias
 
+    sole_source_has_star = sole_source_alias is not None and (
+        wildcards.has_bare_star or sole_source_alias in wildcards.qualified_star_tables
+    )
+
     # 2. Column / output alias reference
     if isinstance(inner, exp.Column) and inner.name:
         col_name = inner.name.lower()
@@ -1558,7 +1611,7 @@ def _resolve_order_expr_output_names(
             }
             if matched:
                 return matched
-            if has_star and sole_source_alias is not None:
+            if sole_source_has_star:
                 return {col_name}
             return set()
 
@@ -1573,17 +1626,21 @@ def _resolve_order_expr_output_names(
                 if qualifier == proj.proj_table and proj.output_name is not None:
                     resolved_qual.add(proj.output_name)
             elif (
+                # Intentional schema-free safety boundary: in multi-source joined queries,
+                # an unqualified projection (`SELECT category`) cannot prove which joined
+                # relation owns `category`, so qualified `ORDER BY t.category` is only
+                # accepted when `t` is the verified sole outer FROM source.
                 sole_source_alias is not None
                 and qualifier == sole_source_alias
                 and proj.output_name is not None
             ):
                 resolved_qual.add(proj.output_name)
-        if not resolved_qual and has_star and sole_source_alias == qualifier:
+        if not resolved_qual and sole_source_has_star and sole_source_alias == qualifier:
             resolved_qual.add(col_name)
         return resolved_qual
 
-    # 3. Exact normalized AST expression matching a projected alias
-    inner_sql = inner.sql("sqlite").lower()
+    # 3. Exact identifier-normalized AST expression matching a projected alias (preserving literals)
+    inner_sql = _normalize_expr_sql_preserve_literals(inner)
     return {
         proj.output_name
         for proj in projections

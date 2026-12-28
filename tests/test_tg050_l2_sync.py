@@ -1070,3 +1070,142 @@ def test_n4_result_only_checkers_reject_missing_or_blank_sql_argument(
         )
         assert cr_res.verdict is CheckVerdict.FAIL
         assert "[run_sql call 2 of 2]" in cr_res.message
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("sqlglot") is None,
+    reason="requires optional extra guidevault[text2sql] (sqlglot)",
+)
+def test_b4_order_by_expression_matching_preserves_sql_literal_case(
+    tmp_path: Path,
+) -> None:
+    from guidevault.compiler import load_checks_spec
+    from guidevault.packs.text2sql import get_domain_pack
+    from guidevault.packs.text2sql.fixture import build_acme_commerce_db
+    from guidevault.packs.text2sql.sandbox import execute_readonly_sql
+    from guidevault.packs.text2sql.scenarios import render_scenario_sql, seed_acme_vault
+
+    db_path = build_acme_commerce_db(tmp_path / "acme.sqlite", seed=42)
+    vault = seed_acme_vault(tmp_path / "vault", promote_all=True, approved_by="sme_alice")
+    order_checker = get_domain_pack().invariant_checkers["sql.has_order_and_limit"]
+
+    margin_checks = load_checks_spec(vault, "recognized_date_weighted_margin")
+    margin_order_inv = next(
+        inv for inv in margin_checks.property_invariants if inv.kind == "sql.has_order_and_limit"
+    )
+    margin_base = render_scenario_sql(
+        "recognized_date_weighted_margin", margin_checks.cases[0].params, mode="passing"
+    )
+    case_proj_sql = margin_base.replace(
+        "SELECT p.category,",
+        "SELECT CASE WHEN o.status='completed' THEN p.category END AS category,",
+    )
+    assert "CASE WHEN o.status='completed' THEN p.category END AS category" in case_proj_sql
+
+    def _eval_order(order_clause: str) -> Any:
+        sql = case_proj_sql.replace("ORDER BY p.category ASC", order_clause)
+        env = execute_readonly_sql(db_path, sql)
+        assert env["status"] == "ok", env
+        rec = CaseRunRecord(
+            eval_id=margin_checks.cases[0].eval_id,
+            invocation_id="inv_b4",
+            params=dict(margin_checks.cases[0].params),
+            user_prompt=margin_checks.cases[0].user_prompt,
+            tool_calls=({"name": "run_sql", "args": {"sql": sql}},),
+            tool_responses=({"name": "run_sql", "response": env},),
+            final_response="Done.",
+            session_state_empty=True,
+        )
+        return order_checker.evaluate(rec, margin_order_inv.params)
+
+    # Exact literal match and identifier-case-insensitive match MUST PASS
+    assert (
+        _eval_order("ORDER BY CASE WHEN o.status='completed' THEN p.category END ASC").verdict
+        is CheckVerdict.PASS
+    )
+    assert (
+        _eval_order("ORDER BY CASE WHEN O.STATUS='completed' THEN P.CATEGORY END ASC").verdict
+        is CheckVerdict.PASS
+    )
+
+    # Different string literal case ('COMPLETED') or value ('pending') MUST FAIL
+    assert (
+        _eval_order("ORDER BY CASE WHEN o.status='COMPLETED' THEN p.category END ASC").verdict
+        is CheckVerdict.FAIL
+    )
+    assert (
+        _eval_order("ORDER BY CASE WHEN o.status='pending' THEN p.category END ASC").verdict
+        is CheckVerdict.FAIL
+    )
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("sqlglot") is None,
+    reason="requires optional extra guidevault[text2sql] (sqlglot)",
+)
+def test_n5_qualified_sole_source_wildcard_and_parenthesized_direct_columns(
+    tmp_path: Path,
+) -> None:
+    from guidevault.compiler import load_checks_spec
+    from guidevault.packs.text2sql import get_domain_pack
+    from guidevault.packs.text2sql.fixture import build_acme_commerce_db
+    from guidevault.packs.text2sql.sandbox import execute_readonly_sql
+    from guidevault.packs.text2sql.scenarios import render_scenario_sql, seed_acme_vault
+
+    db_path = build_acme_commerce_db(tmp_path / "acme.sqlite", seed=42)
+    vault = seed_acme_vault(tmp_path / "vault", promote_all=True, approved_by="sme_alice")
+    order_checker = get_domain_pack().invariant_checkers["sql.has_order_and_limit"]
+
+    margin_checks = load_checks_spec(vault, "recognized_date_weighted_margin")
+    margin_order_inv = next(
+        inv for inv in margin_checks.property_invariants if inv.kind == "sql.has_order_and_limit"
+    )
+    margin_base = render_scenario_sql(
+        "recognized_date_weighted_margin", margin_checks.cases[0].params, mode="passing"
+    )
+    margin_inner = margin_base.replace(" ORDER BY p.category ASC", "")
+    assert margin_inner != margin_base
+
+    def _eval_sql(sql: str) -> Any:
+        env = execute_readonly_sql(db_path, sql)
+        assert env["status"] == "ok", env
+        rec = CaseRunRecord(
+            eval_id=margin_checks.cases[0].eval_id,
+            invocation_id="inv_n5",
+            params=dict(margin_checks.cases[0].params),
+            user_prompt=margin_checks.cases[0].user_prompt,
+            tool_calls=({"name": "run_sql", "args": {"sql": sql}},),
+            tool_responses=({"name": "run_sql", "response": env},),
+            final_response="Done.",
+            session_state_empty=True,
+        )
+        return order_checker.evaluate(rec, margin_order_inv.params)
+
+    # N5a: Qualified sole-source wildcard SELECT q.* passes for q.category & category, fails for x
+    sole_q_star = "SELECT q.* FROM (__INNER__) AS q ORDER BY q.category ASC".replace(
+        "__INNER__", margin_inner
+    )
+    assert _eval_sql(sole_q_star).verdict is CheckVerdict.PASS
+
+    sole_q_star_unqual = "SELECT q.* FROM (__INNER__) AS q ORDER BY category ASC".replace(
+        "__INNER__", margin_inner
+    )
+    assert _eval_sql(sole_q_star_unqual).verdict is CheckVerdict.PASS
+
+    cross_q_star_wrong = (
+        "SELECT q.* FROM (__INNER__) AS q "
+        "CROSS JOIN (SELECT 0 AS category) x ORDER BY x.category ASC"
+    ).replace("__INNER__", margin_inner)
+    assert _eval_sql(cross_q_star_wrong).verdict is CheckVerdict.FAIL
+
+    # N5b: Parenthesized direct column (p.category) & ((p.category)) pass for p.category, fail for x
+    paren_proj = margin_base.replace("SELECT p.category,", "SELECT (p.category),")
+    assert _eval_sql(paren_proj).verdict is CheckVerdict.PASS
+
+    double_paren_proj = margin_base.replace("SELECT p.category,", "SELECT ((p.category)),")
+    assert _eval_sql(double_paren_proj).verdict is CheckVerdict.PASS
+
+    paren_wrong_src = paren_proj.replace(
+        " WHERE ", " CROSS JOIN (SELECT 0 AS category) x WHERE "
+    ).replace("ORDER BY p.category ASC", "ORDER BY x.category ASC")
+    assert _eval_sql(paren_wrong_src).verdict is CheckVerdict.FAIL
