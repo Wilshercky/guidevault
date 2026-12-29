@@ -101,7 +101,10 @@ def _parse_finite_number(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        parsed = float(value)
+        try:
+            parsed = float(value)
+        except (OverflowError, TypeError, ValueError):
+            return None
         return parsed if math.isfinite(parsed) else None
     if isinstance(value, str):
         stripped = value.strip()
@@ -176,9 +179,16 @@ class InvoiceTaxOracleRunner:
                 verdict=CheckVerdict.FAIL,
                 message="Invalid candidate response.",
             )
-        actual_tax = _parse_finite_number(candidate.get("tax"))
-        actual_total = _parse_finite_number(candidate.get("total"))
+        raw_tax = candidate.get("tax")
+        raw_total = candidate.get("total")
+        actual_tax = _parse_finite_number(raw_tax)
+        actual_total = _parse_finite_number(raw_total)
         if actual_tax is None or actual_total is None:
+            invalid_fields: list[str] = []
+            if actual_tax is None:
+                invalid_fields.append(f"tax ({type(raw_tax).__name__})")
+            if actual_total is None:
+                invalid_fields.append(f"total ({type(raw_total).__name__})")
             return CheckResult(
                 card_id="",
                 eval_id=record.eval_id,
@@ -186,8 +196,8 @@ class InvoiceTaxOracleRunner:
                 kind=self.kind,
                 verdict=CheckVerdict.FAIL,
                 message=(
-                    "Invoice oracle rejected non-finite or non-numeric candidate values: "
-                    f"tax={candidate.get('tax')!r}, total={candidate.get('total')!r}."
+                    "Invoice oracle rejected non-finite or non-numeric candidate field(s): "
+                    f"{', '.join(invalid_fields)}."
                 ),
             )
         if abs(actual_tax - expected_tax) > tolerance or abs(actual_total - expected_total) > (

@@ -1,7 +1,5 @@
 # guidevault
 
-> **Private Pre-Release Notice:** `Wilshercky/guidevault` is currently private and pre-release (`v0.2.0`; not yet published to PyPI). Keep repository visibility private, use feature-branch pull requests targeting `main`, and never merge directly to `main`.
-
 ![guidevault architecture: Guidance Vault to SHA-256 Approval to Guidance Runtime and Dynamic Oracle Eval](docs/assets/guidevault-architecture-hero.svg)
 
 `guidevault` is an open-source, domain-agnostic **Guidance Vault**, **Guidance Runtime**, and domain-expert evaluation companion for Python, MCP, and Google ADK agents. It keeps human-approved operating rules separate from tool-policy enforcement (`tiergate`), runs on a strict 2-dependency core (`pydantic`, `pyyaml`), and turns failed agent traces into deterministic **Property Invariant**s and perturbed-seed **Dynamic Oracle**s.

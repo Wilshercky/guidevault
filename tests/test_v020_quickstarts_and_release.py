@@ -291,16 +291,31 @@ def test_hero_svg_exists_valid_cleanroom_and_self_contained() -> None:
         assert required_label in svg_text, f"Missing label {required_label!r} in hero SVG"
 
 
+def test_hero_svg_adk_caption_avoids_stateless_and_mentions_session_state() -> None:
+    svg_text = HERO_SVG_PATH.read_text(encoding="utf-8")
+    assert "stateless" not in svg_text.lower()
+    assert "session.state" in svg_text
+
+    root = ET.fromstring(svg_text)  # noqa: S314
+    ns = {"svg": "http://www.w3.org/2000/svg"}
+    runtime_group = root.find(".//svg:g[@id='stage-runtime']", ns)
+    assert runtime_group is not None, "Missing stage-runtime group in hero SVG"
+    runtime_texts = ["".join(el.itertext()) for el in runtime_group.findall(".//svg:text", ns)]
+    assert all("stateless" not in text.lower() for text in runtime_texts)
+    assert any("session.state" in text for text in runtime_texts)
+
+
 def test_readme_banner_links_fences_and_canonical_references() -> None:
     assert README_PATH.is_file()
     readme = README_PATH.read_text(encoding="utf-8")
 
-    # 1. Retain private pre-release banner intact near the top (removed only in Gate 0B).
-    top_section = "\n".join(readme.splitlines()[:12])
-    assert "Private Pre-Release Notice" in top_section
-    assert "private" in top_section.lower()
-    assert "v0.2.0" in top_section
-    assert "not yet published to PyPI" in top_section
+    # 1. Gate 0B pre-public README has the private pre-release banner removed.
+    assert "Private Pre-Release Notice" not in readme
+    assert "not yet published to PyPI" not in readme
+    assert "Keep repository visibility private" not in readme
+    first_nonempty = [line for line in readme.splitlines() if line.strip()][:2]
+    assert first_nonempty[0] == "# guidevault"
+    assert "docs/assets/guidevault-architecture-hero.svg" in first_nonempty[1]
 
     # 2. Zero em/en dashes and zero host paths.
     assert "\u2014" not in readme, "Em dash forbidden in README.md"
@@ -464,6 +479,195 @@ def test_custom_pack_oracle_rejects_nan_via_guidance_runtime_and_evaluator(
     oracle_res = [r for r in results if r.kind == "invoice_api.tax_total_oracle"]
     assert len(oracle_res) == 1
     assert oracle_res[0].verdict is CheckVerdict.FAIL
+
+
+@pytest.mark.parametrize("oversized", [10**400, -(10**400)], ids=["pos_10e400", "neg_10e400"])
+def test_custom_pack_parse_and_oracle_reject_oversized_int(oversized: int) -> None:
+    cpq = _load_example_module("_gv_test_cpq_n7_unit", EXAMPLES_DIR / "custom_pack_quickstart.py")
+    assert cpq._parse_finite_number(oversized) is None
+
+    runner = cpq.InvoiceTaxOracleRunner()
+    record = CaseRunRecord(
+        eval_id="compute_regional_invoice_tax__na_slice",
+        invocation_id="inv_oversized_int",
+        params={"region": "NA", "currency": "USD", "subtotal": 200.0, "tax_rate": 0.08},
+        user_prompt="Quote NA invoice.",
+        tool_responses=(
+            {
+                "name": "quote_invoice",
+                "response": {
+                    "currency": "USD",
+                    "subtotal": 200.0,
+                    "tax": oversized,
+                    "total": oversized,
+                },
+            },
+        ),
+    )
+    result = runner.evaluate(record, {"tool_name": "quote_invoice"})
+    assert result.verdict is CheckVerdict.FAIL
+
+
+@pytest.mark.parametrize("oversized", [10**400, -(10**400)], ids=["pos_10e400", "neg_10e400"])
+def test_custom_pack_oracle_rejects_oversized_int_via_guidance_runtime_and_evaluator(
+    tmp_path: Path,
+    oversized: int,
+) -> None:
+    cpq = _load_example_module("_gv_test_cpq_n7_rt", EXAMPLES_DIR / "custom_pack_quickstart.py")
+    registry = DomainPackRegistry(discover=False)
+    registry.register(cpq.build_invoice_domain_pack())
+
+    vault = tmp_path / "vault"
+    init_vault(vault)
+    note_path = vault / "inbox" / "invoice_tax_rule.md"
+    note_path.write_text(cpq._REVIEW_NOTE_MD, encoding="utf-8")
+    promote_review_note(
+        vault,
+        note_path,
+        approved_by="sme_billing",
+        note="Verify oversized int rejection",
+        registry=registry,
+    )
+
+    checks = load_checks_spec(vault, "compute_regional_invoice_tax")
+    case = checks.cases[0]
+    runtime = GuidanceRuntime(vault)
+    with runtime.record(
+        "inv_oversized_int_case",
+        eval_id=case.eval_id,
+        params=case.params,
+        user_prompt=case.user_prompt,
+        domain="invoice_api",
+    ) as rec:
+        rec.inject_system_prompt("You are a billing assistant.")
+        rec.record_tool_call("quote_invoice", {"subtotal": 200.0, "tax_rate": 0.08})
+        rec.record_tool_result(
+            "quote_invoice",
+            {"currency": "USD", "subtotal": 200.0, "tax": oversized, "total": oversized},
+        )
+        rec.record_final_response("Quoted invoice.")
+
+    results = CheckEvaluator(registry=registry).evaluate_case(checks, rec.to_case_record())
+    oracle_res = [r for r in results if r.kind == "invoice_api.tax_total_oracle"]
+    assert len(oracle_res) == 1
+    assert oracle_res[0].verdict is CheckVerdict.FAIL
+    assert oracle_res[0].verdict is not CheckVerdict.ERROR
+
+
+@pytest.mark.parametrize(
+    ("tax_val", "total_val", "expected_field"),
+    [
+        (10**4300, 216.0, "tax"),
+        (16.0, 10**4300, "total"),
+        (-(10**4300), 216.0, "tax"),
+        (16.0, -(10**4300), "total"),
+    ],
+    ids=[
+        "pos_10e4300_tax",
+        "pos_10e4300_total",
+        "neg_10e4300_tax",
+        "neg_10e4300_total",
+    ],
+)
+def test_custom_pack_oracle_rejects_4301_digit_int_direct(
+    tax_val: Any,
+    total_val: Any,
+    expected_field: str,
+) -> None:
+    cpq = _load_example_module(
+        "_gv_test_cpq_n7_4301_unit",
+        EXAMPLES_DIR / "custom_pack_quickstart.py",
+    )
+    bad_val = tax_val if expected_field == "tax" else total_val
+    assert cpq._parse_finite_number(bad_val) is None
+
+    runner = cpq.InvoiceTaxOracleRunner()
+    record = CaseRunRecord(
+        eval_id="compute_regional_invoice_tax__na_slice",
+        invocation_id="inv_4301_digit_int",
+        params={"region": "NA", "currency": "USD", "subtotal": 200.0, "tax_rate": 0.08},
+        user_prompt="Quote NA invoice.",
+        tool_responses=(
+            {
+                "name": "quote_invoice",
+                "response": {
+                    "currency": "USD",
+                    "subtotal": 200.0,
+                    "tax": tax_val,
+                    "total": total_val,
+                },
+            },
+        ),
+    )
+    result = runner.evaluate(record, {"tool_name": "quote_invoice"})
+    assert result.verdict is CheckVerdict.FAIL
+    assert expected_field in result.message
+
+
+@pytest.mark.parametrize(
+    ("tax_val", "total_val", "expected_field"),
+    [
+        (10**4300, 216.0, "tax"),
+        (16.0, 10**4300, "total"),
+        (-(10**4300), 216.0, "tax"),
+        (16.0, -(10**4300), "total"),
+    ],
+    ids=[
+        "pos_10e4300_tax",
+        "pos_10e4300_total",
+        "neg_10e4300_tax",
+        "neg_10e4300_total",
+    ],
+)
+def test_custom_pack_oracle_rejects_4301_digit_int_via_guidance_runtime_and_evaluator(
+    tmp_path: Path,
+    tax_val: Any,
+    total_val: Any,
+    expected_field: str,
+) -> None:
+    cpq = _load_example_module(
+        "_gv_test_cpq_n7_4301_rt",
+        EXAMPLES_DIR / "custom_pack_quickstart.py",
+    )
+    registry = DomainPackRegistry(discover=False)
+    registry.register(cpq.build_invoice_domain_pack())
+
+    vault = tmp_path / "vault"
+    init_vault(vault)
+    note_path = vault / "inbox" / "invoice_tax_rule.md"
+    note_path.write_text(cpq._REVIEW_NOTE_MD, encoding="utf-8")
+    promote_review_note(
+        vault,
+        note_path,
+        approved_by="sme_billing",
+        note="Verify 4301-digit int formatting-safe rejection",
+        registry=registry,
+    )
+
+    checks = load_checks_spec(vault, "compute_regional_invoice_tax")
+    case = checks.cases[0]
+    runtime = GuidanceRuntime(vault)
+    with runtime.record(
+        "inv_4301_digit_int_case",
+        eval_id=case.eval_id,
+        params=case.params,
+        user_prompt=case.user_prompt,
+        domain="invoice_api",
+    ) as rec:
+        rec.inject_system_prompt("You are a billing assistant.")
+        rec.record_tool_call("quote_invoice", {"subtotal": 200.0, "tax_rate": 0.08})
+        rec.record_tool_result(
+            "quote_invoice",
+            {"currency": "USD", "subtotal": 200.0, "tax": tax_val, "total": total_val},
+        )
+        rec.record_final_response("Quoted invoice.")
+
+    results = CheckEvaluator(registry=registry).evaluate_case(checks, rec.to_case_record())
+    oracle_res = [r for r in results if r.kind == "invoice_api.tax_total_oracle"]
+    assert len(oracle_res) == 1
+    assert oracle_res[0].verdict is CheckVerdict.FAIL
+    assert oracle_res[0].verdict is not CheckVerdict.ERROR
+    assert expected_field in oracle_res[0].message
 
 
 @pytest.mark.skipif(
