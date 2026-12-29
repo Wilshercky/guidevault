@@ -101,7 +101,10 @@ def _parse_finite_number(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        parsed = float(value)
+        try:
+            parsed = float(value)
+        except (OverflowError, TypeError, ValueError):
+            return None
         return parsed if math.isfinite(parsed) else None
     if isinstance(value, str):
         stripped = value.strip()

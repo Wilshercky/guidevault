@@ -88,7 +88,7 @@
     <!-- ADK card -->
     <rect x="566" y="244" width="236" height="42" rx="8" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
     <text x="578" y="262" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#312E81">ADK Adapter [adk]</text>
-    <text x="578" y="278" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#475569">GuidevaultAdkPlugin (stateless)</text>
+    <text x="578" y="278" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#475569">No session.state writes</text>
 
     <text x="684" y="305" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#4338CA">Optional side-by-side policy gate: tiergate</text>
   </g>
