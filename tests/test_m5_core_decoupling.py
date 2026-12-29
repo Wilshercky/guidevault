@@ -420,6 +420,36 @@ def test_b3_demo_app_installed_wheel_positive_path(tmp_path: Path) -> None:
     )
     assert venv_proc.returncode == 0, venv_proc.stderr
 
+    sync_env = {
+        **offline_env,
+        "UV_PROJECT_ENVIRONMENT": str(venv_dir),
+    }
+    sync_env.pop("VIRTUAL_ENV", None)
+    sync_env.pop("UV_NO_DEV", None)
+    sync_proc = subprocess.run(  # noqa: S603
+        [
+            uv_bin,
+            "sync",
+            "--frozen",
+            "--offline",
+            "--no-install-project",
+            "--extra",
+            "adk",
+            "--extra",
+            "text2sql",
+            "--group",
+            "dev",
+            "--python",
+            "3.12",
+        ],
+        cwd=REPO_ROOT,
+        env=sync_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert sync_proc.returncode == 0, sync_proc.stderr
+
     venv_python = venv_dir / "bin" / "python"
     install_proc = subprocess.run(  # noqa: S603
         [
@@ -427,10 +457,10 @@ def test_b3_demo_app_installed_wheel_positive_path(tmp_path: Path) -> None:
             "pip",
             "install",
             "--offline",
+            "--no-deps",
             "--python",
             str(venv_python),
-            f"{wheel_path}[adk,text2sql]",
-            f"tiergate[adk]=={tiergate_ver}",
+            str(wheel_path),
         ],
         env=offline_env,
         check=False,
@@ -439,8 +469,23 @@ def test_b3_demo_app_installed_wheel_positive_path(tmp_path: Path) -> None:
     )
     assert install_proc.returncode == 0, install_proc.stderr
 
+    check_proc = subprocess.run(  # noqa: S603
+        [
+            uv_bin,
+            "pip",
+            "check",
+            "--python",
+            str(venv_python),
+        ],
+        env=offline_env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert check_proc.returncode == 0, check_proc.stderr
+
     smoke_code = (
-        "import asyncio, socket, tempfile\n"
+        "import asyncio, importlib.metadata, socket, tempfile\n"
         "from pathlib import Path\n"
         "def _block(*args, **kwargs):\n"
         "    raise RuntimeError('Outbound sockets blocked in wheel smoke')\n"
@@ -449,7 +494,9 @@ def test_b3_demo_app_installed_wheel_positive_path(tmp_path: Path) -> None:
         "import guidevault\n"
         "gv_file = Path(guidevault.__file__).resolve()\n"
         "assert 'site-packages' in gv_file.parts, str(gv_file)\n"
+        f"assert gv_file.is_relative_to(Path({str(venv_dir)!r}).resolve()), gv_file\n"
         f"assert not gv_file.is_relative_to(Path({str(REPO_ROOT / 'src')!r}).resolve()), gv_file\n"
+        f"assert importlib.metadata.version('tiergate') == {tiergate_ver!r}\n"
         "from guidevault.packs.text2sql.demo_app import build_demo_app, run_demo_prompt_offline\n"
         "from guidevault.packs.text2sql.fixture import build_acme_commerce_db\n"
         "from guidevault.packs.text2sql.scenarios import seed_acme_vault\n"
