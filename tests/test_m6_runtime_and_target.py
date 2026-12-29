@@ -2053,3 +2053,251 @@ def test_r3_n2_non_callable_type_name_respects_runtime_extra_denylist(
     msg = str(exc_info.value)
     assert "orchid_marker" not in msg.casefold()
     assert "[REDACTED]" in msg
+
+
+# ---------------------------------------------------------------------------
+# 8. PR #19 Round-4 Astra Closure Regressions (B9)
+# ---------------------------------------------------------------------------
+
+
+def test_r4_b9_injected_cards_containers_and_variants_revalidated_without_leaks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from collections import deque
+
+    from guidevault.models import InjectedCardRef
+
+    vault, _, _ = _setup_promoted_target_vault(tmp_path, with_oracle=False)
+
+    class _SubRef(InjectedCardRef):
+        sneaky: str = "fixture_only_sub_secret"
+
+    state: dict[str, Any] = {}
+    seen_slices: list[str] = []
+
+    def _wrap_container(container_kind: str, ref: InjectedCardRef) -> Any:
+        ref_any: Any = ref
+        if container_kind == "tuple":
+            return (ref_any,)
+        if container_kind == "set":
+            return {ref_any}
+        if container_kind == "frozenset":
+            return frozenset([ref_any])
+        if container_kind == "deque":
+            return deque([ref_any])
+        if container_kind == "iter":
+            return iter([ref_any])
+        raise AssertionError(f"Unknown container kind: {container_kind}")
+
+    def _target(case: CompiledEvalCaseSpec, rt: GuidanceRuntime) -> Any:
+        seen_slices.append(case.slice_id)
+        with rt.record(eval_id=case.eval_id) as rec:
+            rec.inject_system_prompt("", case.user_prompt)
+            rec.record_session_state({})
+            rec.record_final_response("net revenue")
+        record = rec.to_case_record()
+        if case.slice_id != "emea":
+            return record
+
+        base_ref = record.injected_cards[0]
+        variant: str = state["variant"]
+        if variant == "valid":
+            ref = base_ref
+        elif variant == "ordinary_extra":
+            ref = base_ref.model_copy(update={"ordinary_extra": "fixture_only_secret_42"})
+        elif variant == "spec_hash_none":
+            ref = base_ref.model_copy(update={"spec_hash": None})
+        elif variant == "private_note":
+            ref = base_ref.model_copy(update={"__private_note": "fixture_only_secret_priv"})
+        elif variant == "pydantic_note":
+            ref = base_ref.model_copy(update={"__pydantic_note": "fixture_only_secret_pyd"})
+        elif variant == "subclass":
+            ref = _SubRef(card_id=base_ref.card_id, spec_hash=base_ref.spec_hash)
+        else:
+            raise AssertionError(f"Unknown variant: {variant}")
+
+        wrapped = _wrap_container(state["container"], ref)
+        if state["return_form"] == "mapping":
+            payload = dict(record.model_dump())
+            payload["injected_cards"] = wrapped
+            return payload
+        return record.model_copy(update={"injected_cards": wrapped})
+
+    _register_ephemeral_module(monkeypatch, "_r4_b9_mod", {"run_case": _target})
+
+    secret_tokens = (
+        "fixture_only_secret_42",
+        "fixture_only_secret_priv",
+        "fixture_only_secret_pyd",
+        "fixture_only_sub_secret",
+    )
+
+    # 1. Full 2 x 3 x 5 matrix (return_form x container x variant)
+    idx = 0
+    for return_form in ("mapping", "instance"):
+        for container in ("tuple", "set", "frozenset"):
+            for variant in (
+                "valid",
+                "ordinary_extra",
+                "spec_hash_none",
+                "private_note",
+                "pydantic_note",
+            ):
+                idx += 1
+                seen_slices.clear()
+                state["return_form"] = return_form
+                state["container"] = container
+                state["variant"] = variant
+                run_id = f"r4_b9_m_{idx}"
+                rc = cli_main(
+                    [
+                        "eval",
+                        "--vault",
+                        str(vault),
+                        "--target",
+                        "_r4_b9_mod:run_case",
+                        "--run-id",
+                        run_id,
+                    ]
+                )
+                stderr_text = capsys.readouterr().err
+                report_raw = (vault / "state" / "reports" / f"{run_id}.json").read_text(
+                    encoding="utf-8"
+                )
+                report_data = json.loads(report_raw)
+                assert seen_slices == ["emea", "apac"], (return_form, container, variant)
+                for tok in secret_tokens:
+                    assert tok not in stderr_text, (return_form, container, variant, tok)
+                    assert tok not in report_raw, (return_form, container, variant, tok)
+                if variant == "valid":
+                    assert rc == int(EvalExitCode.PASS), (return_form, container, report_data)
+                    assert report_data["passed"] == 6
+                    assert report_data["failed"] == 0
+                    assert report_data["errored"] == 0
+                else:
+                    assert rc == int(EvalExitCode.ERROR), (
+                        return_form,
+                        container,
+                        variant,
+                        report_data,
+                    )
+                    assert report_data["passed"] == 3, (
+                        return_form,
+                        container,
+                        variant,
+                        report_data,
+                    )
+                    assert report_data["failed"] == 0
+                    assert report_data["errored"] == 1
+                    err_rows = [r for r in report_data["results"] if r["verdict"] == "ERROR"]
+                    assert len(err_rows) == 1
+                    assert err_rows[0]["check_id"] == "target_execution"
+                    assert err_rows[0]["eval_id"] == "card_m6_rev__emea"
+
+    # 2. Subclass bypass inside set and frozenset + deque and iter containers on injected_cards
+    extra_cases = (
+        ("mapping", "set", "subclass"),
+        ("instance", "set", "subclass"),
+        ("mapping", "frozenset", "subclass"),
+        ("instance", "frozenset", "subclass"),
+        ("mapping", "deque", "ordinary_extra"),
+        ("instance", "deque", "ordinary_extra"),
+        ("mapping", "iter", "ordinary_extra"),
+        ("instance", "iter", "ordinary_extra"),
+    )
+    for case_num, (return_form, container, variant) in enumerate(extra_cases, start=1):
+        seen_slices.clear()
+        state["return_form"] = return_form
+        state["container"] = container
+        state["variant"] = variant
+        run_id = f"r4_b9_ex_{case_num}"
+        rc = cli_main(
+            [
+                "eval",
+                "--vault",
+                str(vault),
+                "--target",
+                "_r4_b9_mod:run_case",
+                "--run-id",
+                run_id,
+            ]
+        )
+        stderr_text = capsys.readouterr().err
+        report_raw = (vault / "state" / "reports" / f"{run_id}.json").read_text(encoding="utf-8")
+        report_data = json.loads(report_raw)
+        assert seen_slices == ["emea", "apac"], (return_form, container, variant)
+        assert rc == int(EvalExitCode.ERROR), (return_form, container, variant, report_data)
+        assert report_data["passed"] == 3
+        assert report_data["failed"] == 0
+        assert report_data["errored"] == 1
+        for tok in secret_tokens:
+            assert tok not in stderr_text
+            assert tok not in report_raw
+
+
+def test_r4_b9_unhashable_detached_set_in_non_schema_fields_fails_closed_per_slice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault, _, _ = _setup_promoted_target_vault(tmp_path, with_oracle=False)
+    mode_state: dict[str, str] = {}
+    seen_slices: list[str] = []
+
+    def _target(case: CompiledEvalCaseSpec, rt: GuidanceRuntime) -> Any:
+        seen_slices.append(case.slice_id)
+        with rt.record(eval_id=case.eval_id) as rec:
+            rec.inject_system_prompt("", case.user_prompt)
+            rec.record_session_state({})
+            rec.record_final_response("net revenue")
+        record = rec.to_case_record()
+        if case.slice_id != "emea":
+            return record
+        valid_ref = record.injected_cards[0]
+        tagged_ref: Any = valid_ref.model_copy(
+            update={"ordinary_extra": "fixture_only_unhash_secret"}
+        )
+        mode = mode_state["mode"]
+        if mode == "params_set":
+            return rec.to_case_record(params={"labels": {tagged_ref}})
+        if mode == "params_frozenset":
+            return rec.to_case_record(params={"labels": frozenset([tagged_ref])})
+        if mode == "extra_set":
+            return record.model_copy(update={"ordinary_extra": {tagged_ref}})
+        return record.model_copy(update={"ordinary_extra": frozenset([tagged_ref])})
+
+    _register_ephemeral_module(monkeypatch, "_r4_b9_unhash_mod", {"run_case": _target})
+
+    for mode in ("params_set", "params_frozenset", "extra_set", "extra_frozenset"):
+        seen_slices.clear()
+        mode_state["mode"] = mode
+        run_id = f"r4_b9_{mode}"
+        rc = cli_main(
+            [
+                "eval",
+                "--vault",
+                str(vault),
+                "--target",
+                "_r4_b9_unhash_mod:run_case",
+                "--run-id",
+                run_id,
+            ]
+        )
+        stderr_text = capsys.readouterr().err
+        report_raw = (vault / "state" / "reports" / f"{run_id}.json").read_text(encoding="utf-8")
+        report_data = json.loads(report_raw)
+        assert seen_slices == ["emea", "apac"], mode
+        assert rc == int(EvalExitCode.ERROR), (mode, report_data)
+        assert report_data["passed"] == 3, (mode, report_data)
+        assert report_data["failed"] == 0, (mode, report_data)
+        assert report_data["errored"] == 1, (mode, report_data)
+        err_rows = [r for r in report_data["results"] if r["verdict"] == "ERROR"]
+        assert len(err_rows) == 1
+        assert err_rows[0]["check_id"] == "target_execution"
+        assert err_rows[0]["eval_id"] == "card_m6_rev__emea"
+        assert "non-hashable detached elements" in err_rows[0]["message"]
+        assert "fixture_only_unhash_secret" not in stderr_text
+        assert "fixture_only_unhash_secret" not in report_raw
+        assert "non-hashable detached elements" in stderr_text

@@ -8,10 +8,11 @@ import copy
 import importlib
 import inspect
 import json
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+import types
+from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, Union, cast, get_args, get_origin
 
 from pydantic import BaseModel, ValidationError
 
@@ -226,22 +227,112 @@ _PYDANTIC_INTERNAL_ATTRS: frozenset[str] = frozenset(
 )
 
 
+def _unwrap_optional_and_annotated(annotation: Any) -> Any:
+    """Unwrap Annotated[...] and Optional[...] / T | None wrappers."""
+    current = annotation
+    while True:
+        origin = get_origin(current)
+        if origin is Annotated:
+            args = get_args(current)
+            if args:
+                current = args[0]
+                continue
+        if origin in (Union, types.UnionType):
+            non_none = [arg for arg in get_args(current) if arg is not type(None)]
+            if len(non_none) == 1:
+                current = non_none[0]
+                continue
+        return current
+
+
+def _single_model_annotation(annotation: Any) -> type[BaseModel] | None:
+    """Return BaseModel subclass when annotation denotes a single (or optional) BaseModel."""
+    unwrapped = _unwrap_optional_and_annotated(annotation)
+    if isinstance(unwrapped, type) and issubclass(unwrapped, BaseModel):
+        return unwrapped
+    return None
+
+
+def _sequence_model_annotation(annotation: Any) -> type[BaseModel] | None:
+    """Return BaseModel element subclass for tuple[M, ...], list[M], or Sequence[M] fields."""
+    unwrapped = _unwrap_optional_and_annotated(annotation)
+    origin = get_origin(unwrapped)
+    if origin not in (tuple, list, Sequence):
+        return None
+    args = get_args(unwrapped)
+    if not args:
+        return None
+    if origin is tuple:
+        if len(args) == 2 and args[1] is Ellipsis:
+            return _single_model_annotation(args[0])
+        elem_models = [_single_model_annotation(arg) for arg in args]
+        first = elem_models[0]
+        if first is not None and all(m is first for m in elem_models):
+            return first
+        return None
+    if len(args) == 1:
+        return _single_model_annotation(args[0])
+    return None
+
+
+def _extract_model_raw_mapping(val: BaseModel) -> dict[str, Any]:
+    """Extract declared fields, non-internal vars(val) entries, and __pydantic_extra__."""
+    raw: dict[str, Any] = {}
+    for field_name in type(val).model_fields:
+        raw[field_name] = getattr(val, field_name)
+    for raw_key, raw_val in vars(val).items():
+        if raw_key in _PYDANTIC_INTERNAL_ATTRS:
+            continue
+        if raw_key not in raw:
+            raw[raw_key] = raw_val
+    extras = getattr(val, "__pydantic_extra__", None)
+    if isinstance(extras, Mapping):
+        for extra_k, extra_v in cast(Mapping[Any, Any], extras).items():
+            raw[str(extra_k)] = extra_v
+    return raw
+
+
+def _detach_for_model(value: Any, model_cls: type[BaseModel]) -> Any:
+    """Detach a BaseModel or Mapping using model_cls annotations so nested models revalidate."""
+    raw_items: list[tuple[Any, Any]]
+    if isinstance(value, BaseModel):
+        raw_items = list(_extract_model_raw_mapping(value).items())
+    elif isinstance(value, Mapping):
+        raw_items = list(cast(Mapping[Any, Any], value).items())
+    else:
+        return _detach_value(value)
+
+    model_fields = model_cls.model_fields
+    detached: dict[Any, Any] = {}
+    for raw_key, field_val in raw_items:
+        key = copy.deepcopy(raw_key)
+        field_info = model_fields.get(raw_key) if isinstance(raw_key, str) else None
+        if field_info is not None and field_info.annotation is not None:
+            seq_model = _sequence_model_annotation(field_info.annotation)
+            if (
+                seq_model is not None
+                and isinstance(field_val, Iterable)
+                and not isinstance(
+                    field_val,
+                    (str, bytes, bytearray, memoryview, Mapping, BaseModel),
+                )
+            ):
+                detached[key] = tuple(
+                    _detach_for_model(elem, seq_model) for elem in cast(Iterable[Any], field_val)
+                )
+                continue
+            single_model = _single_model_annotation(field_info.annotation)
+            if single_model is not None and field_val is not None:
+                detached[key] = _detach_for_model(field_val, single_model)
+                continue
+        detached[key] = _detach_value(field_val)
+    return detached
+
+
 def _detach_value(val: Any) -> Any:
     """Recursively detach Pydantic models and containers while preserving container types."""
     if isinstance(val, BaseModel):
-        detached: dict[str, Any] = {}
-        for field_name in type(val).model_fields:
-            detached[field_name] = _detach_value(getattr(val, field_name))
-        for raw_key, raw_val in vars(val).items():
-            if raw_key in _PYDANTIC_INTERNAL_ATTRS:
-                continue
-            if raw_key not in detached:
-                detached[raw_key] = _detach_value(raw_val)
-        extras = getattr(val, "__pydantic_extra__", None)
-        if isinstance(extras, Mapping):
-            for extra_k, extra_v in cast(Mapping[Any, Any], extras).items():
-                detached[str(extra_k)] = _detach_value(extra_v)
-        return detached
+        return {k: _detach_value(v) for k, v in _extract_model_raw_mapping(val).items()}
     if isinstance(val, Mapping):
         return {copy.deepcopy(k): _detach_value(v) for k, v in cast(Mapping[Any, Any], val).items()}
     if isinstance(val, tuple):
@@ -253,13 +344,19 @@ def _detach_value(val: Any) -> Any:
         try:
             return {_detach_value(item) for item in typed_set}
         except TypeError:
-            return copy.deepcopy(typed_set)
+            raise EvalRuntimeError(
+                "Target return contains an unordered collection with non-hashable "
+                "detached elements."
+            ) from None
     if isinstance(val, frozenset):
         typed_fset = cast(frozenset[Any], val)
         try:
             return frozenset(_detach_value(item) for item in typed_fset)
         except TypeError:
-            return copy.deepcopy(typed_fset)
+            raise EvalRuntimeError(
+                "Target return contains an unordered collection with non-hashable "
+                "detached elements."
+            ) from None
     return copy.deepcopy(val)
 
 
@@ -344,13 +441,8 @@ def _validate_target_case_result(
 ) -> CaseRunRecord:
     """Detach, revalidate target return value, and project canonical deep-copied case.params."""
     detached_payload: dict[str, Any]
-    if isinstance(raw_result, CaseRunRecord):
-        detached_payload = cast(dict[str, Any], _detach_value(raw_result))
-    elif isinstance(raw_result, Mapping):
-        detached_payload = cast(
-            dict[str, Any],
-            _detach_value(dict(cast(Mapping[Any, Any], raw_result))),
-        )
+    if isinstance(raw_result, (CaseRunRecord, Mapping)):
+        detached_payload = cast(dict[str, Any], _detach_for_model(raw_result, CaseRunRecord))
     else:
         raise TypeError(
             f"Target returned unsupported type {type(raw_result).__name__!r}; "
