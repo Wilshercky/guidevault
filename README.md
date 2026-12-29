@@ -103,10 +103,21 @@ Additional release documentation:
 
 Every subcommand below is exposed by `guidevault` (`guidevault --help`). Prefix with `uv run --no-sync` or activate `.venv`:
 
-1. **Initialize a Guidance Vault** (or seed the synthetic `acme_commerce` demo when `[text2sql]` is installed):
+1. **Initialize a Guidance Vault**:
+
+   `guidevault init` creates the split-mutability directory skeleton along with `VAULT-RULES.md` and an empty append-only `state/approvals.jsonl` ledger (even when `guidevault[text2sql]` is installed):
 
    ```sh
    guidevault init ./my-vault
+   ```
+
+   To populate a synthetic Text2SQL demo vault instead (requires `guidevault[text2sql]`), call `guidevault.packs.text2sql.scenarios.seed_acme_vault`:
+
+   ```sh
+   uv run --no-sync python -c "
+   from guidevault.packs.text2sql.scenarios import seed_acme_vault
+   seed_acme_vault('./tmp-acme-vault', promote_all=True, approved_by='sme_alice')
+   "
    ```
 
 2. **Approve or revoke a Guidance Card** (append-only `state/approvals.jsonl`):
@@ -130,14 +141,22 @@ Every subcommand below is exposed by `guidevault` (`guidevault --help`). Prefix 
      --tag <tag> --prompt-template "<prompt with {{param}}>" --sweep-profile <profile>
    ```
 
-5. **Dry-run compile and human-gated promote**:
+5. **Author the seeded Review Note in `inbox/<slug>.md`**:
+
+   Compiling or promoting the bare seeded skeleton fails closed with exit code `2` until you author the required sections in `inbox/<slug>.md`:
+   - **Section 2 (`General rule`)**: write the non-empty, parametric, filter- and time-invariant operating rule.
+   - **Structured checks**: add at least one fenced `yaml invariants` block in Section 3 and/or a fenced `yaml oracle` block in Section 4.
+   - **Sweep Profile**: ensure the named **Sweep Profile** resolves in `world/sweeps/<profile>.yaml`, an installed **Domain Pack**, or an inline fenced YAML block binding every `{{param}}` / `:param` placeholder.
+   - **Section 5 (`Human sign-off`)**: identify the reviewer and check all three readiness boxes (`- [x]`).
+
+6. **Dry-run compile and human-gated promote**:
 
    ```sh
    guidevault compile inbox/<slug>.md --vault ./my-vault --dry-run
    guidevault promote inbox/<slug>.md --vault ./my-vault --by @sme_reviewer --note "Verified checks"
    ```
 
-6. **Evaluate compiled evalsets** across offline trace replay (`--traces`), plain Python callables (`--target`), or Google ADK apps (`--app`):
+7. **Evaluate compiled evalsets** across offline trace replay (`--traces`), plain Python callables (`--target`), or Google ADK apps (`--app`):
 
    ```sh
    # Offline JSONL trace replay (zero network, zero API key)

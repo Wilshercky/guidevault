@@ -1,6 +1,6 @@
 # guidevault v0.2.0 Pre-Release Clean-Room and Offline Verification Audit
 
-Status: Pre-public (`PRIVATE` repository; Gate 0A offline verification complete, awaiting opt-in `$0.50`-capped live Gemini E2E smoke and owner sign-off prior to Gate 0B)
+Status: Pre-public (`PRIVATE` repository; M8 PR verification recorded below; Gate 0A still pending PR #21 merge with green `offline-gate` on `main`, opt-in `$0.50`-capped live Gemini E2E smoke on the built `0.2.0` wheel, and explicit owner Gate 0B sign-off)
 Target Release: `guidevault 0.2.0`
 Specification: [docs/specs/v0.2.0-runtime-mcp-public-launch.md](specs/v0.2.0-runtime-mcp-public-launch.md)
 Staged Promotion Plan: [docs/promotion-plan-v0.2.0.md](promotion-plan-v0.2.0.md)
@@ -27,6 +27,7 @@ Staged Promotion Plan: [docs/promotion-plan-v0.2.0.md](promotion-plan-v0.2.0.md)
 2. **Hero visual (`docs/assets/guidevault-architecture-hero.svg`):**
    - Valid well-formed XML SVG (`1120x430` high-contrast light card frame readable on GitHub light and dark themes).
    - Zero `<script>` elements, zero external URLs (only standard W3C SVG namespace), zero external fonts or `@import`, zero host paths, and zero em/en dashes.
+   - Rendered geometry verified in Playwright WebKit at native `1120x430` across all 36 `<text>` elements: minimum inner horizontal margin `12.00px` (`>= 10px` on every card, badge, and feedback pill) and zero overlap with borders or dashed paths.
 3. **Documentation hygiene (`README.md`, `docs/audit-v0.2.0.md`):**
    - Private pre-release banner retained intact at the top of `README.md`.
    - All relative Markdown links verified against repository files and all CommonMark code fences verified balanced.
@@ -58,7 +59,8 @@ Built offline (`UV_OFFLINE=1 PIP_NO_INDEX=1 UV_PYTHON_DOWNLOADS=never GEMINI_API
 - Source distribution: `guidevault-0.2.0.tar.gz`
 - `.github/workflows/publish.yml` metadata inspection replay: `PASS`
   - Confirmed `Version: 0.2.0`, `guidevault/py.typed`, `LICENSE`, `console_scripts` (`guidevault = guidevault.cli:main`), and `guidevault.domain_packs` (`text2sql = guidevault.packs.text2sql:get_domain_pack`).
-  - Confirmed exact core `Requires-Dist` (`pydantic`, `pyyaml`), exact atomic `Provides-Extra` (`adk`, `mcp`, `text2sql`), zero `tiergate` in wheel metadata, zero `google-adk[eval]`, and zero `.db`/`.sqlite` blobs in both wheel and sdist.
+  - Confirmed exact core `Requires-Dist` (`pydantic`, `pyyaml`), exact atomic `Provides-Extra` (`adk`, `mcp`, `text2sql`), zero occurrences in `Requires-Dist` for both `tiergate` and `google-adk[eval]` (note: the embedded `README.md` body payload in `METADATA` documents side-by-side `tiergate` pairing and zero-`google-adk[eval]` policy while `Requires-Dist` headers have zero hits), and zero `.db`/`.sqlite` blobs in both wheel and sdist.
+  - `twine check --strict dist/*`: `PASS`.
 
 All disposable wheel installs ran from outside the repository checkout under `UV_OFFLINE=1 PIP_NO_INDEX=1 GEMINI_API_KEY=""` and cleaned up on exit:
 
@@ -89,8 +91,8 @@ Executed completely offline (`UV_OFFLINE=1 PIP_NO_INDEX=1 GEMINI_API_KEY=""`):
 
 | Verification Gate | Result |
 | :--- | :--- |
-| Isolated 2-dep core test group (`uv sync --frozen --no-dev --group test --no-extra adk --no-extra mcp --no-extra text2sql` + `.venv/bin/pytest -rs` + post-test absence check) | `PASS`: `1050 passed, 39 skipped` (`0` collection errors; `google`/`google.adk`, `sqlglot`, `tiergate`, `mcp` absent post-test) |
-| Full dev + all extras `make check` (`ruff check`, `ruff format --check`, strict `pyright`, `check_imports.py`, `check_cleanroom.py`, socket-blocked `pytest`) | `PASS`: `ruff` clean (`77 files already formatted`), strict `pyright` `0/0/0`, `check_imports` `PASS`, `check_cleanroom` `PASS`, `1123 passed, 0 skipped` |
+| Isolated 2-dep core test group (`uv sync --frozen --no-dev --group test --no-extra adk --no-extra mcp --no-extra text2sql` + `.venv/bin/pytest -rs` + post-test absence check) | `PASS`: `1061 passed, 40 skipped` (`0` collection errors; `google`/`google.adk`, `sqlglot`, `tiergate`, `mcp` absent post-test) |
+| Full dev + all extras `make check` (`ruff check`, `ruff format --check`, strict `pyright`, `check_imports.py`, `check_cleanroom.py`, socket-blocked `pytest`) | `PASS`: `ruff` clean (`77 files already formatted`), strict `pyright` `0/0/0`, `check_imports` `PASS`, `check_cleanroom` `PASS`, `1135 passed, 0 skipped` |
 | Standalone `.venv/bin/python -I -S scripts/check_imports.py` | `PASS` (core/adapter isolation and zero `google-adk[eval]` verified) |
 | `uv run --no-sync pre-commit run --all-files` | `PASS` (all 5 hooks passed) |
 
@@ -98,6 +100,13 @@ Executed completely offline (`UV_OFFLINE=1 PIP_NO_INDEX=1 GEMINI_API_KEY=""`):
 
 ## 7. Remaining Gate 0A / Gate 0B Actions
 
-1. Complete opt-in `$0.50`-capped live Gemini E2E smoke test on the built `guidevault-0.2.0` wheel outside offline CI (Gate 0A).
-2. Obtain explicit operator sign-off on offline audit and live E2E evidence (Gate 0A).
-3. Execute Gate 0B strictly in operator order: remove `README.md` pre-release banner in a dedicated commit/PR, flip repository visibility to `PUBLIC`, configure PyPI Trusted Publisher, tag/publish GitHub Release `v0.2.0`, and verify public `pip install guidevault==0.2.0`.
+1. **Gate 0A (Private Pre-Release Prerequisites):**
+   - Merge Draft PR `#21` into `main` and confirm required `offline-gate` CI passes on `main`.
+   - Complete the opt-in `$0.50`-capped live Gemini E2E smoke test on the built `guidevault-0.2.0` wheel outside offline CI.
+   - Obtain explicit owner sign-off on the M8 audit and live E2E evidence before entering Gate 0B.
+2. **Gate 0B (Operator-Only Release Execution):**
+   - Remove the `README.md` private pre-release banner in a single operator-approved commit/PR immediately before tagging `v0.2.0`.
+   - Flip `Wilshercky/guidevault` visibility from `PRIVATE` to `PUBLIC`.
+   - Configure PyPI Trusted Publishing, tag and publish GitHub Release `v0.2.0`, and verify clean public installs from PyPI across core plus all three extras (`guidevault==0.2.0`, `guidevault[adk]==0.2.0`, `guidevault[mcp]==0.2.0`, and `guidevault[text2sql]==0.2.0`).
+3. **Promotional Waves Hold:**
+   - Do not begin promotional Waves 1 through 3 until both Gate 0B post-publish verification is complete and companion `tiergate v0.5.0` Wave 2 has settled.

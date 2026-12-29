@@ -7,6 +7,7 @@ also runs a side-by-side `ToolGuard` pairing check; otherwise skips pairing clea
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
 import tempfile
@@ -137,18 +138,18 @@ def evaluate_case(case: CompiledEvalCaseSpec, runtime: GuidanceRuntime) -> CaseR
 
 
 def _run_optional_tiergate_pairing(runtime: GuidanceRuntime) -> None:
-    try:
-        from pydantic import BaseModel, ConfigDict
-        from tiergate.audit.sinks import InMemoryAuditSink
-        from tiergate.guard import ToolGuard, ToolPolicyBlockedError
-        from tiergate.models import PolicyGateVerdict
-        from tiergate.policies import ToolPolicy, ToolRule
-    except ImportError:
+    if importlib.util.find_spec("tiergate") is None:
         print(
             "[tiergate pairing] skipped (optional companion 'tiergate' is not installed; "
             "install with: pip install guidevault 'tiergate>=0.5.0,<0.6')"
         )
         return
+
+    from pydantic import BaseModel, ConfigDict
+    from tiergate.audit.sinks import InMemoryAuditSink
+    from tiergate.guard import ToolGuard, ToolPolicyBlockedError
+    from tiergate.models import PolicyGateVerdict
+    from tiergate.policies import ToolPolicy, ToolRule
 
     class _FetchArgs(BaseModel):
         model_config = ConfigDict(extra="forbid")

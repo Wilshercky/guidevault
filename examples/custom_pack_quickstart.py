@@ -8,6 +8,7 @@ installing any optional extras (`adk`, `mcp`, `text2sql`, `tiergate`).
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from collections.abc import Mapping
@@ -95,6 +96,25 @@ class InvoiceRequiredFieldsChecker:
         )
 
 
+def _parse_finite_number(value: Any) -> float | None:
+    """Strictly parse a finite number, rejecting bool, None, NaN, +/-inf, and bad strings."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = float(stripped)
+        except ValueError:
+            return None
+        return parsed if math.isfinite(parsed) else None
+    return None
+
+
 class InvoiceTaxOracleRunner:
     """Custom Dynamic Oracle computing expected tax and total from slice parameters on the fly."""
 
@@ -116,8 +136,19 @@ class InvoiceTaxOracleRunner:
     ) -> CheckResult:
         del comparison, pack_options
         validated = self.validate_spec(spec)
-        subtotal = float(record.params["subtotal"])
-        tax_rate = float(record.params["tax_rate"])
+        subtotal = _parse_finite_number(record.params.get("subtotal"))
+        tax_rate = _parse_finite_number(record.params.get("tax_rate"))
+        if subtotal is None or tax_rate is None:
+            return CheckResult(
+                card_id="",
+                eval_id=record.eval_id,
+                check_id="",
+                kind=self.kind,
+                verdict=CheckVerdict.FAIL,
+                message=(
+                    "Invoice oracle failed: slice subtotal and tax_rate must be finite numbers."
+                ),
+            )
         expected_tax = round(subtotal * tax_rate, 2)
         expected_total = round(subtotal + expected_tax, 2)
 
@@ -145,8 +176,20 @@ class InvoiceTaxOracleRunner:
                 verdict=CheckVerdict.FAIL,
                 message="Invalid candidate response.",
             )
-        actual_tax = float(candidate.get("tax", -1.0))
-        actual_total = float(candidate.get("total", -1.0))
+        actual_tax = _parse_finite_number(candidate.get("tax"))
+        actual_total = _parse_finite_number(candidate.get("total"))
+        if actual_tax is None or actual_total is None:
+            return CheckResult(
+                card_id="",
+                eval_id=record.eval_id,
+                check_id="",
+                kind=self.kind,
+                verdict=CheckVerdict.FAIL,
+                message=(
+                    "Invoice oracle rejected non-finite or non-numeric candidate values: "
+                    f"tax={candidate.get('tax')!r}, total={candidate.get('total')!r}."
+                ),
+            )
         if abs(actual_tax - expected_tax) > tolerance or abs(actual_total - expected_total) > (
             tolerance
         ):

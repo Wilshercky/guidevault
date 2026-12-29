@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import importlib.util
 import os
 import re
 import subprocess
@@ -9,10 +11,22 @@ import sys
 import tomllib
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
 import guidevault
+from guidevault import (
+    CaseRunRecord,
+    CheckEvaluator,
+    CheckVerdict,
+    DomainPackRegistry,
+    GuidanceRuntime,
+    init_vault,
+    load_checks_spec,
+    promote_review_note,
+)
 from tests._optional_deps import has_google_adk, has_mcp, has_sqlglot, has_tiergate
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -52,6 +66,29 @@ _LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 _FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 
 
+_BLOCKED_NETWORK_AUDIT_EVENTS: tuple[str, ...] = (
+    "socket.connect",
+    "socket.getaddrinfo",
+    "socket.gethostbyname",
+    "socket.gethostbyaddr",
+    "socket.sendto",
+    "socket.sendmsg",
+)
+
+_CHILD_NETWORK_GUARD_SNIPPET = (
+    "import socket, sys\n"
+    f"_BLOCKED_NET_EVENTS = frozenset({_BLOCKED_NETWORK_AUDIT_EVENTS!r})\n"
+    "def _blocked_network(*args, **kwargs):\n"
+    "    raise RuntimeError('Outbound network calls are blocked in offline quickstart child.')\n"
+    "socket.socket.connect = _blocked_network\n"
+    "socket.create_connection = _blocked_network\n"
+    "def _network_audit_hook(event, args):\n"
+    "    if event in _BLOCKED_NET_EVENTS:\n"
+    "        raise RuntimeError(f'Blocked network audit event in offline child: {event}')\n"
+    "sys.addaudithook(_network_audit_hook)\n"
+)
+
+
 def _offline_env() -> dict[str, str]:
     env = dict(os.environ)
     env["GEMINI_API_KEY"] = ""
@@ -63,8 +100,13 @@ def _offline_env() -> dict[str, str]:
 
 def _run_script_direct(script_path: Path, cwd: Path) -> subprocess.CompletedProcess[str]:
     assert script_path.is_file(), f"Missing quickstart script: {script_path}"
+    runner_code = (
+        "import runpy\n"
+        + _CHILD_NETWORK_GUARD_SNIPPET
+        + f"runpy.run_path({str(script_path)!r}, run_name='__main__')\n"
+    )
     return subprocess.run(  # noqa: S603
-        [sys.executable, str(script_path)],
+        [sys.executable, "-c", runner_code],
         cwd=str(cwd),
         env=_offline_env(),
         check=False,
@@ -81,19 +123,24 @@ def _run_script_with_blocked_modules(
     assert script_path.is_file(), f"Missing quickstart script: {script_path}"
     runner_code = (
         "import runpy, sys\n"
-        f"_BLOCKED = {blocked_prefixes!r}\n"
-        "class _BlockFinder:\n"
-        "    def find_spec(self, fullname, path=None, target=None):\n"
-        "        for prefix in _BLOCKED:\n"
-        "            if fullname == prefix or fullname.startswith(prefix + '.'):\n"
-        "                raise ModuleNotFoundError(f'Blocked optional module: {fullname}')\n"
-        "        return None\n"
-        "for mod_name in list(sys.modules):\n"
-        "    for prefix in _BLOCKED:\n"
-        "        if mod_name == prefix or mod_name.startswith(prefix + '.'):\n"
-        "            sys.modules.pop(mod_name, None)\n"
-        "sys.meta_path.insert(0, _BlockFinder())\n"
-        f"runpy.run_path({str(script_path)!r}, run_name='__main__')\n"
+        + _CHILD_NETWORK_GUARD_SNIPPET
+        + f"_BLOCKED = {blocked_prefixes!r}\n"
+        + "class _FilteredFinder:\n"
+        + "    def __init__(self, inner):\n"
+        + "        self._inner = inner\n"
+        + "    def find_spec(self, fullname, path=None, target=None):\n"
+        + "        for prefix in _BLOCKED:\n"
+        + "            if fullname == prefix or fullname.startswith(prefix + '.'):\n"
+        + "                return None\n"
+        + "        return self._inner.find_spec(fullname, path, target)\n"
+        + "    def __getattr__(self, name):\n"
+        + "        return getattr(self._inner, name)\n"
+        + "for mod_name in list(sys.modules):\n"
+        + "    for prefix in _BLOCKED:\n"
+        + "        if mod_name == prefix or mod_name.startswith(prefix + '.'):\n"
+        + "            sys.modules.pop(mod_name, None)\n"
+        + "sys.meta_path[:] = [_FilteredFinder(f) for f in sys.meta_path]\n"
+        + f"runpy.run_path({str(script_path)!r}, run_name='__main__')\n"
     )
     return subprocess.run(  # noqa: S603
         [sys.executable, "-c", runner_code],
@@ -103,6 +150,15 @@ def _run_script_with_blocked_modules(
         capture_output=True,
         text=True,
     )
+
+
+def _load_example_module(module_name: str, script_path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(module_name, script_path)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def test_python_runtime_quickstart_standalone_without_tiergate(tmp_path: Path) -> None:
@@ -322,3 +378,154 @@ def test_version_020_parity_across_pyproject_init_and_audit() -> None:
         assert pattern.search(audit_text) is None, (
             f"Host path matched in docs/audit-v0.2.0.md: {pattern.pattern}"
         )
+
+
+@pytest.mark.parametrize(
+    ("bad_tax", "bad_total"),
+    [
+        ("NaN", "NaN"),
+        (float("nan"), float("nan")),
+        ("inf", "inf"),
+        ("-inf", "-inf"),
+        (True, False),
+        (None, None),
+        ("not-a-number", "216.0"),
+        ("", "216.0"),
+        (0.0, 200.0),
+    ],
+)
+def test_custom_pack_oracle_rejects_non_finite_and_invalid_values(
+    bad_tax: Any,
+    bad_total: Any,
+) -> None:
+    cpq = _load_example_module("_gv_test_cpq_unit", EXAMPLES_DIR / "custom_pack_quickstart.py")
+    runner = cpq.InvoiceTaxOracleRunner()
+    record = CaseRunRecord(
+        eval_id="compute_regional_invoice_tax__na_slice",
+        invocation_id="inv_bad_oracle_val",
+        params={"region": "NA", "currency": "USD", "subtotal": 200.0, "tax_rate": 0.08},
+        user_prompt="Quote NA invoice.",
+        tool_responses=(
+            {
+                "name": "quote_invoice",
+                "response": {
+                    "currency": "USD",
+                    "subtotal": 200.0,
+                    "tax": bad_tax,
+                    "total": bad_total,
+                },
+            },
+        ),
+    )
+    result = runner.evaluate(record, {"tool_name": "quote_invoice"})
+    assert result.verdict is CheckVerdict.FAIL, (
+        f"Expected FAIL for tax={bad_tax!r}, total={bad_total!r}, got {result}"
+    )
+
+
+def test_custom_pack_oracle_rejects_nan_via_guidance_runtime_and_evaluator(
+    tmp_path: Path,
+) -> None:
+    cpq = _load_example_module("_gv_test_cpq_rt", EXAMPLES_DIR / "custom_pack_quickstart.py")
+    registry = DomainPackRegistry(discover=False)
+    registry.register(cpq.build_invoice_domain_pack())
+
+    vault = tmp_path / "vault"
+    init_vault(vault)
+    note_path = vault / "inbox" / "invoice_tax_rule.md"
+    note_path.write_text(cpq._REVIEW_NOTE_MD, encoding="utf-8")
+    promote_review_note(
+        vault,
+        note_path,
+        approved_by="sme_billing",
+        note="Verify NaN rejection",
+        registry=registry,
+    )
+
+    checks = load_checks_spec(vault, "compute_regional_invoice_tax")
+    case = checks.cases[0]
+    runtime = GuidanceRuntime(vault)
+    with runtime.record(
+        "inv_nan_case",
+        eval_id=case.eval_id,
+        params=case.params,
+        user_prompt=case.user_prompt,
+        domain="invoice_api",
+    ) as rec:
+        rec.inject_system_prompt("You are a billing assistant.")
+        rec.record_tool_call("quote_invoice", {"subtotal": 200.0, "tax_rate": 0.08})
+        rec.record_tool_result(
+            "quote_invoice",
+            {"currency": "USD", "subtotal": 200.0, "tax": "NaN", "total": "NaN"},
+        )
+        rec.record_final_response("Quoted invoice.")
+
+    results = CheckEvaluator(registry=registry).evaluate_case(checks, rec.to_case_record())
+    oracle_res = [r for r in results if r.kind == "invoice_api.tax_total_oracle"]
+    assert len(oracle_res) == 1
+    assert oracle_res[0].verdict is CheckVerdict.FAIL
+
+
+@pytest.mark.skipif(
+    not has_tiergate(),
+    reason="requires installed tiergate to verify broken submodule error propagation",
+)
+def test_broken_tiergate_submodule_raises_instead_of_skipping(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    init_vault(vault)
+    runtime = GuidanceRuntime(vault)
+
+    prq = _load_example_module("_gv_test_prq_n4", EXAMPLES_DIR / "python_runtime_quickstart.py")
+    with (
+        patch.dict(sys.modules, {"tiergate.guard": None}),
+        pytest.raises(ModuleNotFoundError),
+    ):
+        prq._run_optional_tiergate_pairing(runtime)
+
+    if has_mcp():
+        mgq = _load_example_module("_gv_test_mgq_n4", EXAMPLES_DIR / "mcp_guidance_quickstart.py")
+        with (
+            patch.dict(sys.modules, {"tiergate.adapters.mcp": None}),
+            pytest.raises(ModuleNotFoundError),
+        ):
+            asyncio.run(mgq._run_optional_tiergate_mcp_pairing(runtime))
+
+
+def test_quickstart_child_subprocesses_enforce_socket_and_audit_network_guards(
+    tmp_path: Path,
+) -> None:
+    probe = tmp_path / "net_probe.py"
+    probe.write_text(
+        "import socket\n"
+        "assert socket.socket.connect.__name__ == '_blocked_network', socket.socket.connect\n"
+        "assert socket.create_connection.__name__ == '_blocked_network', socket.create_connection\n"
+        "for label, fn in (\n"
+        "    ('connect', lambda: socket.socket().connect(('127.0.0.1', 9))),\n"
+        "    ('create_connection', lambda: socket.create_connection(('127.0.0.1', 9))),\n"
+        "    ('getaddrinfo', lambda: socket.getaddrinfo('example.com', 80)),\n"
+        "    ('sendto', lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto("
+        "b'x', ('127.0.0.1', 9))),\n"
+        "):\n"
+        "    try:\n"
+        "        fn()\n"
+        "    except RuntimeError as exc:\n"
+        "        assert 'Blocked' in str(exc) or 'blocked' in str(exc), f'{label}: {exc}'\n"
+        "    else:\n"
+        "        raise AssertionError(f'{label} was not blocked')\n"
+        "print('CHILD_NET_GUARD_OK')\n",
+        encoding="utf-8",
+    )
+
+    res_direct = _run_script_direct(probe, cwd=tmp_path)
+    assert res_direct.returncode == 0, f"stdout:\n{res_direct.stdout}\nstderr:\n{res_direct.stderr}"
+    assert "CHILD_NET_GUARD_OK" in res_direct.stdout
+
+    res_blocked = _run_script_with_blocked_modules(
+        probe,
+        cwd=tmp_path,
+        blocked_prefixes=("tiergate",),
+    )
+    assert res_blocked.returncode == 0, (
+        f"stdout:\n{res_blocked.stdout}\nstderr:\n{res_blocked.stderr}"
+    )
+    assert "CHILD_NET_GUARD_OK" in res_blocked.stdout

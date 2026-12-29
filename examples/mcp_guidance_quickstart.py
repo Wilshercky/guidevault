@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import importlib.metadata
+import importlib.util
 import json
 import os
 import tempfile
@@ -164,17 +165,17 @@ def _seed_approved_vault(vault: Path) -> None:
 
 
 async def _run_optional_tiergate_mcp_pairing(runtime: GuidanceRuntime) -> None:
-    try:
-        from pydantic import BaseModel, ConfigDict
-        from tiergate.adapters.mcp import TiergateMcpGate
-        from tiergate.models import PolicyGateVerdict
-        from tiergate.policies import ToolPolicy, ToolRule
-    except ImportError:
+    if importlib.util.find_spec("tiergate") is None:
         print(
             "[tiergate pairing] skipped (optional companion 'tiergate' is not installed; "
             "install with: pip install 'guidevault[mcp]' 'tiergate[mcp]>=0.5.0,<0.6')"
         )
         return
+
+    from pydantic import BaseModel, ConfigDict
+    from tiergate.adapters.mcp import TiergateMcpGate
+    from tiergate.models import PolicyGateVerdict
+    from tiergate.policies import ToolPolicy, ToolRule
 
     class _QueryArgs(BaseModel):
         model_config = ConfigDict(extra="forbid")
