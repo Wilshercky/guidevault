@@ -98,6 +98,26 @@ jobs:
           assert importlib.util.find_spec("mcp") is None
           PY
 
+      - name: Extra-isolated [mcp] smoke (no google.adk, sqlglot, or tiergate)
+        run: |
+          uv sync --frozen --no-dev --no-group test --no-extra adk --extra mcp --no-extra text2sql
+          uv run --no-sync python - <<'PY'
+          import importlib.util
+
+          import mcp
+          from guidevault.adapters.mcp import register_guidevault_mcp, wrap_mcp_client
+
+          assert mcp is not None
+          assert callable(register_guidevault_mcp)
+          assert callable(wrap_mcp_client)
+          assert (
+              importlib.util.find_spec("google") is None
+              or importlib.util.find_spec("google.adk") is None
+          )
+          assert importlib.util.find_spec("sqlglot") is None
+          assert importlib.util.find_spec("tiergate") is None
+          PY
+
       - name: Extra-isolated [text2sql] smoke (no google.adk, mcp, or tiergate)
         run: |
           uv sync --frozen --no-dev --no-group test --no-extra adk --no-extra mcp --extra text2sql
