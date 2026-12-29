@@ -425,6 +425,13 @@ def register_guidevault_mcp(
     Supports high-level FastMCP (mcp 1.x) / MCPServer (mcp 2.x), low-level mcp.server.Server
     (both mcp 1.x decorator and mcp 2.x add_request_handler APIs), and duck-typed equivalents.
     Never registers any write tools. Raises TypeError on unsupported server objects.
+
+    Fail-closed tamper semantics:
+    Adapter callbacks and low-level ``mcp.server.Server`` handlers preserve
+    ``TamperOrUnapprovedError`` (``TAMPER_OR_UNAPPROVED``) directly on all five routes.
+    High-level ``FastMCP`` / ``MCPServer`` SDK wrappers may wrap callback exceptions
+    (e.g. ``ResourceError``, ``UnexpectedResourceError``, or ``ValueError``) while keeping
+    ``TamperOrUnapprovedError`` in the exception chain (``__cause__`` / ``__context__``).
     """
     if top_k < 0:
         raise ValueError("top_k must be >= 0.")
@@ -501,7 +508,9 @@ def register_guidevault_mcp(
             return _read_world_fact(item_id)
         raise PathFenceViolationError("Path fence violation: unsupported guidevault resource URI.")
 
-    # Surface 1: High-level FastMCP (mcp 1.x) / MCPServer (mcp 2.x) / duck-typed equivalent
+    # Surface 1: High-level FastMCP (mcp 1.x) / MCPServer (mcp 2.x) / duck-typed equivalent.
+    # Callbacks raise TamperOrUnapprovedError directly; SDK wrappers may wrap it while
+    # preserving TamperOrUnapprovedError on __cause__ / __context__.
     resource_reg = getattr(server, "resource", None)
     prompt_reg = getattr(server, "prompt", None)
     if callable(resource_reg) and callable(prompt_reg):
@@ -685,7 +694,8 @@ def register_guidevault_mcp(
             ],
         )
 
-    # Surface 2: Low-level mcp 2.x mcp.server.Server (add_request_handler API)
+    # Surface 2: Low-level mcp 2.x mcp.server.Server (add_request_handler API).
+    # Handlers preserve TamperOrUnapprovedError (TAMPER_OR_UNAPPROVED) directly.
     add_req_handler = getattr(server, "add_request_handler", None)
     if callable(add_req_handler):
         mt = _load_mcp_types_module()
@@ -741,7 +751,8 @@ def register_guidevault_mcp(
         add_req_handler("prompts/get", mt.GetPromptRequestParams, _on_get_prompt)
         return server
 
-    # Surface 3: Low-level mcp 1.x mcp.server.Server & duck-typed low-level servers
+    # Surface 3: Low-level mcp 1.x mcp.server.Server & duck-typed low-level servers.
+    # Handlers preserve TamperOrUnapprovedError (TAMPER_OR_UNAPPROVED) directly.
     if all(callable(getattr(server, m, None)) for m in _LOWLEVEL_DECORATOR_METHODS):
         read_contents_cls = _load_read_resource_contents_cls()
 
@@ -1055,11 +1066,15 @@ class _TracedMcpClient:
         return await self._client.__aexit__(*exc_info)
 
     def _safe_record_error(self, sanitized_name: str, exc: BaseException) -> None:
-        """Sanitize and buffer tool error without ever masking the original tool exception."""
+        """Best-effort error recording invoked ONLY while handling an already-raised tool error.
+
+        Catches BaseException (including asyncio.CancelledError) so secondary recording or
+        sanitization failures can never replace or mask the in-flight original tool failure.
+        """
         try:
             try:
                 raw_msg = str(exc)
-            except Exception:
+            except BaseException:
                 raw_msg = f"{type(exc).__name__}: <unprintable exception>"
             sanitized_msg = sanitize_trace_text(raw_msg, extra_denylist=self._combined_denylist)
             sanitized_type_name = sanitize_trace_text(
@@ -1067,8 +1082,9 @@ class _TracedMcpClient:
             )
             proxy_cls = type(sanitized_type_name, (Exception,), {})
             self._recorder.record_tool_error(sanitized_name, proxy_cls(sanitized_msg))
-        except Exception:  # noqa: S110 - intentional non-masking guarantee for original tool error
-            pass
+        except BaseException:
+            # Intentional non-masking guarantee: never replace the in-flight tool exception.
+            return
 
     def _record_result(self, sanitized_name: str, result: Any) -> None:
         normalized_response, is_error, sanitized_denial = _normalize_call_tool_result(

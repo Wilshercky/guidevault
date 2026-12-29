@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import inspect
 import json
@@ -590,6 +591,8 @@ async def test_all_5_routes_fail_closed_with_tamper_error(
         "UNTRUSTED_SENTINEL_XYZ\\sub",
         "UNTRUSTED_SENTINEL_XYZ%2Fsub",
         "%2e%2e",
+        "%252e%252e",
+        "UNTRUSTED_SENTINEL_XYZ%252fescape",
         "UNTRUSTED_SENTINEL_XYZ\x00tail",
     ],
 )
@@ -653,6 +656,11 @@ def test_high_level_rejects_invalid_raw_ids_without_interpolating_input(
         "guidevault://world/%2e%2e",
         "guidevault://world/UNTRUSTED_SENTINEL_XYZ%2Fescape",
         "guidevault://world/UNTRUSTED_SENTINEL_XYZ%00tail",
+        # Double-encoded traversal & slashes
+        "guidevault://card/%252e%252e",
+        "guidevault://card/UNTRUSTED_SENTINEL_XYZ%252fescape",
+        "guidevault://world/%252e%252e",
+        "guidevault://world/UNTRUSTED_SENTINEL_XYZ%252fescape",
     ],
 )
 async def test_low_level_rejects_negative_uris_and_percent_encoded_attacks(
@@ -691,6 +699,40 @@ async def test_emitted_list_ids_enforced_fail_closed(tmp_path: Path) -> None:
         vault_root=vault,
         untrusted_fragments=("UNTRUSTED_SENTINEL_XYZ",),
     )
+
+    # Also enforce fail-closed on an approved active card with an unsafe emitted card_id
+    vault_card = _setup_full_vault(tmp_path / "bad_card_vault")
+    _write_card(
+        vault_card,
+        "bad_id_card.md",
+        card_id="bad/UNTRUSTED_SENTINEL_XYZ",
+        title="Unsafe ID card",
+        status="active",
+        body="Unsafe card id body.",
+    )
+    bad_card = next(
+        c for c in load_guidance_cards(vault_card) if c.id == "bad/UNTRUSTED_SENTINEL_XYZ"
+    )
+    append_approval(
+        vault_card,
+        card_id=bad_card.id,
+        spec_hash=bad_card.spec_hash,
+        approved_by="sme_alice",
+        action=ApprovalAction.APPROVE,
+    )
+    srv_card = _DuckHighLevelServer()
+    register_guidevault_mcp(srv_card, vault_card)
+    for fn in (
+        lambda: srv_card.resources["guidevault://cards"](),
+        lambda: srv_card.prompts["guidevault_guidance"](query="unsafe"),
+    ):
+        with pytest.raises(PathFenceViolationError) as exc_card:
+            fn()
+        _assert_path_free_fence_error(
+            exc_card.value,
+            vault_root=vault_card,
+            untrusted_fragments=("UNTRUSTED_SENTINEL_XYZ",),
+        )
 
 
 @pytest.mark.parametrize(
@@ -783,6 +825,22 @@ async def test_symlinked_subtree_dirs_and_ledger_fail_closed(tmp_path: Path) -> 
         with pytest.raises(PathFenceViolationError) as exc_info2:
             await coro
         _assert_path_free_fence_error(exc_info2.value, vault_root=vault2)
+
+    # Replace guidance/ root directory itself with a symlink
+    vault3 = _setup_full_vault(tmp_path / "v3")
+    external_guidance = tmp_path / "external_guidance"
+    external_guidance.mkdir()
+    for child in (vault3 / "guidance").iterdir():
+        child.rename(external_guidance / child.name)
+    (vault3 / "guidance").rmdir()
+    os.symlink(external_guidance, vault3 / "guidance")
+
+    low_srv3 = _DuckLowLevelServer()
+    register_guidevault_mcp(low_srv3, vault3)
+    for _label, coro in await _invoke_all_5_routes_lowlevel(low_srv3):
+        with pytest.raises(PathFenceViolationError) as exc_info3:
+            await coro
+        _assert_path_free_fence_error(exc_info3.value, vault_root=vault3)
 
 
 async def test_low_level_prompt_string_args_unknown_prompt_and_extra_denylist(
@@ -1141,9 +1199,122 @@ def test_wrap_mcp_client_sync_forwarding(tmp_path: Path) -> None:
     assert case_rec.tool_responses[0]["response"] == {"rows": [10, 20]}
 
 
+async def test_wrap_mcp_client_b1_cancelled_error_and_base_exception_non_masking(
+    tmp_path: Path,
+) -> None:
+    """B1: Secondary BaseException (e.g. CancelledError) in error recording must never mask orig."""
+    vault = _setup_full_vault(tmp_path)
+    runtime = GuidanceRuntime(vault)
+
+    # --- Async client: tool raises ValueError, recorder raises RuntimeError or CancelledError ---
+    for idx, secondary_exc in enumerate(
+        (RuntimeError("recorder"), asyncio.CancelledError("recorder"))
+    ):
+        orig = ValueError("tool failure")
+
+        async def _async_fail(_n: str, _a: Any, exc: BaseException = orig) -> Any:
+            raise exc
+
+        async with runtime.record(f"inv_b1_async_val_{idx}") as rec:
+
+            def _boom_rec(*a: Any, s: BaseException = secondary_exc, **kw: Any) -> None:
+                raise s
+
+            rec.record_tool_error = _boom_rec  # type: ignore[method-assign]
+            client = wrap_mcp_client(_DuckAsyncMcpClient(_async_fail), rec)
+            with pytest.raises(ValueError, match=r"^tool failure$") as exc_info:
+                await client.call_tool("run_sql", {})
+            assert exc_info.value is orig
+            assert str(exc_info.value) == "tool failure"
+
+    # --- Sync client: tool raises ValueError, recorder raises RuntimeError or CancelledError ---
+    for idx, secondary_exc in enumerate(
+        (RuntimeError("recorder"), asyncio.CancelledError("recorder"))
+    ):
+        orig = ValueError("tool failure")
+
+        def _sync_fail(_n: str, _a: Any, exc: BaseException = orig) -> Any:
+            raise exc
+
+        with runtime.record(f"inv_b1_sync_val_{idx}") as rec:
+
+            def _boom_rec_sync(*a: Any, s: BaseException = secondary_exc, **kw: Any) -> None:
+                raise s
+
+            rec.record_tool_error = _boom_rec_sync  # type: ignore[method-assign]
+            client = wrap_mcp_client(_DuckSyncMcpClient(_sync_fail), rec)
+            with pytest.raises(ValueError, match=r"^tool failure$") as exc_info:
+                client.call_tool("run_sql", {})
+            assert exc_info.value is orig
+            assert str(exc_info.value) == "tool failure"
+
+    # --- Async client: tool raises CancelledError, recorder raises RuntimeError ---
+    orig_cancel_async = asyncio.CancelledError("tool cancelled")
+
+    async def _async_cancel(_n: str, _a: Any) -> Any:
+        raise orig_cancel_async
+
+    async with runtime.record("inv_b1_async_cancel") as rec_ca:
+
+        def _boom_rt_async(*a: Any, **kw: Any) -> None:
+            raise RuntimeError("recorder")
+
+        rec_ca.record_tool_error = _boom_rt_async  # type: ignore[method-assign]
+        client_ca = wrap_mcp_client(_DuckAsyncMcpClient(_async_cancel), rec_ca)
+        with pytest.raises(asyncio.CancelledError) as exc_ca:
+            await client_ca.call_tool("run_sql", {})
+        assert exc_ca.value is orig_cancel_async
+
+    # --- Sync client: tool raises CancelledError, recorder raises RuntimeError ---
+    orig_cancel_sync = asyncio.CancelledError("tool cancelled")
+
+    def _sync_cancel(_n: str, _a: Any) -> Any:
+        raise orig_cancel_sync
+
+    with runtime.record("inv_b1_sync_cancel") as rec_cs:
+
+        def _boom_rt_sync(*a: Any, **kw: Any) -> None:
+            raise RuntimeError("recorder")
+
+        rec_cs.record_tool_error = _boom_rt_sync  # type: ignore[method-assign]
+        client_cs = wrap_mcp_client(_DuckSyncMcpClient(_sync_cancel), rec_cs)
+        with pytest.raises(asyncio.CancelledError) as exc_cs:
+            client_cs.call_tool("run_sql", {})
+        assert exc_cs.value is orig_cancel_sync
+
+
 # ---------------------------------------------------------------------------
 # 5. Real MCP SDK & paired tiergate[mcp] integration tests
 # ---------------------------------------------------------------------------
+
+
+def _walk_exception_chain(exc: BaseException) -> list[BaseException]:
+    """Walk __cause__ and __context__ links without looping on cycles."""
+    chain: list[BaseException] = []
+    queue: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while queue:
+        cur = queue.pop(0)
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        chain.append(cur)
+        if cur.__cause__ is not None:
+            queue.append(cur.__cause__)
+        if cur.__context__ is not None:
+            queue.append(cur.__context__)
+    return chain
+
+
+def _assert_tamper_in_chain_never_fence(exc: BaseException, label: str) -> None:
+    chain = _walk_exception_chain(exc)
+    assert any(
+        isinstance(node, TamperOrUnapprovedError) and node.code == "TAMPER_OR_UNAPPROVED"
+        for node in chain
+    ), f"{label}: expected TamperOrUnapprovedError in chain {[repr(n) for n in chain]}"
+    assert not any(isinstance(node, PathFenceViolationError) for node in chain), (
+        f"{label}: unexpected PathFenceViolationError in chain {[repr(n) for n in chain]}"
+    )
 
 
 @pytest.mark.skipif(not has_mcp(), reason="requires optional extra guidevault[mcp]")
@@ -1293,6 +1464,83 @@ async def test_real_mcp_sdk_high_level_and_low_level_servers(tmp_path: Path) -> 
             )
         )
         assert GUIDANCE_BLOCK_START in _extract_prompt_text(p_res.root)
+
+    # --- N1: Verify TamperOrUnapprovedError across ALL 5 routes on both SDK surfaces ---
+    # Check both tampered active card AND missing state/approvals.jsonl with active cards.
+    async def _call_low_read(srv_obj: Any, target_uri: str) -> Any:
+        if hasattr(srv_obj, "get_request_handler"):
+            read_entry: Any = srv_obj.get_request_handler("resources/read")
+            return await read_entry.handler(
+                None, mcp_types.ReadResourceRequestParams(uri=target_uri)
+            )
+        t_any: Any = mcp_types
+        r_req = t_any.ReadResourceRequest
+        return await srv_obj.request_handlers[r_req](
+            r_req(
+                method="resources/read",
+                params=mcp_types.ReadResourceRequestParams(uri=cast(Any, target_uri)),
+            )
+        )
+
+    async def _call_low_prompt(srv_obj: Any, prompt_args: dict[str, str]) -> Any:
+        if hasattr(srv_obj, "get_request_handler"):
+            gp_entry: Any = srv_obj.get_request_handler("prompts/get")
+            return await gp_entry.handler(
+                None,
+                mcp_types.GetPromptRequestParams(name="guidevault_guidance", arguments=prompt_args),
+            )
+        t_any: Any = mcp_types
+        gp_req = t_any.GetPromptRequest
+        return await srv_obj.request_handlers[gp_req](
+            gp_req(
+                method="prompts/get",
+                params=mcp_types.GetPromptRequestParams(
+                    name="guidevault_guidance", arguments=prompt_args
+                ),
+            )
+        )
+
+    for failure_mode in ("missing_approvals_ledger", "tampered_active_card"):
+        mode_vault = _setup_full_vault(tmp_path / f"sdk_{failure_mode}")
+        if failure_mode == "missing_approvals_ledger":
+            (mode_vault / "state" / "approvals.jsonl").unlink()
+        else:
+            card_md = mode_vault / "guidance" / "net_revenue.md"
+            card_md.write_text(
+                card_md.read_text(encoding="utf-8") + "\nTampered body line.\n",
+                encoding="utf-8",
+            )
+
+        h_srv = high_cls(f"gv-high-{failure_mode}")
+        register_guidevault_mcp(h_srv, mode_vault)
+        l_srv = mcp_server_mod.Server(f"gv-low-{failure_mode}")
+        register_guidevault_mcp(l_srv, mode_vault)
+
+        resource_uris = (
+            "guidevault://cards",
+            "guidevault://card/card_net_revenue",
+            "guidevault://world",
+            "guidevault://world/fact_orders_schema",
+        )
+        for uri in resource_uris:
+            with pytest.raises(Exception, match="Error") as h_exc:
+                await h_srv.read_resource(uri)
+            _assert_tamper_in_chain_never_fence(h_exc.value, f"high:{failure_mode}:{uri}")
+
+            with pytest.raises(TamperOrUnapprovedError) as l_exc:
+                await _call_low_read(l_srv, uri)
+            assert l_exc.value.code == "TAMPER_OR_UNAPPROVED"
+            _assert_tamper_in_chain_never_fence(l_exc.value, f"low:{failure_mode}:{uri}")
+
+        # 5th route: guidevault_guidance prompt
+        with pytest.raises(Exception, match="Error") as hp_exc:
+            await h_srv.get_prompt("guidevault_guidance", {"query": "revenue"})
+        _assert_tamper_in_chain_never_fence(hp_exc.value, f"high:{failure_mode}:prompt")
+
+        with pytest.raises(TamperOrUnapprovedError) as lp_exc:
+            await _call_low_prompt(l_srv, {"query": "revenue"})
+        assert lp_exc.value.code == "TAMPER_OR_UNAPPROVED"
+        _assert_tamper_in_chain_never_fence(lp_exc.value, f"low:{failure_mode}:prompt")
 
 
 @pytest.mark.skipif(
