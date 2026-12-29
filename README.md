@@ -1,19 +1,44 @@
 # guidevault
 
-> **Private Pre-Release Notice:** `Wilshercky/guidevault` is currently private and pre-release (`v0.1.1`; not yet published to PyPI). Keep repository visibility private, use feature-branch pull requests targeting `main`, and never merge directly to `main`.
+> **Private Pre-Release Notice:** `Wilshercky/guidevault` is currently private and pre-release (`v0.2.0`; not yet published to PyPI). Keep repository visibility private, use feature-branch pull requests targeting `main`, and never merge directly to `main`.
 
-`guidevault` is a domain-agnostic **Guidance Vault**, runtime ADK adapter, and domain-expert evaluation companion for Google ADK agents (`google-adk==2.17.1`), keeping human-approved operating rules separate from tool-policy enforcement (`tiergate[adk]==0.5.0`).
+![guidevault architecture: Guidance Vault to SHA-256 Approval to Guidance Runtime and Dynamic Oracle Eval](docs/assets/guidevault-architecture-hero.svg)
 
-See [GLOSSARY.md](GLOSSARY.md) for the canonical 11-term domain language and [docs/adr/](docs/adr/) for locked architectural decisions (`ADR-0001` through `ADR-0005`).
+`guidevault` is an open-source, domain-agnostic **Guidance Vault**, **Guidance Runtime**, and domain-expert evaluation companion for Python, MCP, and Google ADK agents. It keeps human-approved operating rules separate from tool-policy enforcement (`tiergate`), runs on a strict 2-dependency core (`pydantic`, `pyyaml`), and turns failed agent traces into deterministic **Property Invariant**s and perturbed-seed **Dynamic Oracle**s.
 
-## Installation
+See [GLOSSARY.md](GLOSSARY.md) for the canonical 11-term domain language, [docs/adr/](docs/adr/) for locked architectural decisions (`ADR-0001` through `ADR-0005`), [docs/specs/v0.2.0-runtime-mcp-public-launch.md](docs/specs/v0.2.0-runtime-mcp-public-launch.md) for the `v0.2.0` engineering specification, and [docs/audit-v0.2.0.md](docs/audit-v0.2.0.md) for the offline pre-release audit.
 
-`guidevault` ships a 2-dependency domain-agnostic core package (`pydantic`, `pyyaml`) plus atomic optional extras (`[adk]`, `[mcp]`, `[text2sql]`). Core `guidevault` never imports `google.adk`, `google.genai`, `tiergate`, `mcp`, `sqlglot`, or `sqlite3`.
+## Why guidevault?
 
-Minimal 2-dependency core local environment (zero optional extras, zero `tiergate`):
+- **Human-approved operating rules, not prompt spaghetti:** Domain experts author plain Markdown **Guidance Card**s, **World Fact**s, **Incident Retro**s, and 5-section **Review Note**s inside a split-mutability **Guidance Vault**. Every `status: active` **Guidance Card** is bound to an append-only SHA-256 **Approval Record** in `state/approvals.jsonl` and fails closed (`TAMPER_OR_UNAPPROVED`) before execution if any hash-covered field changes without re-approval.
+- **2-dependency core across Python, MCP, and Google ADK:** Base `pip install guidevault` installs only `pydantic>=2.12,<3` and `pyyaml>=6.0.2,<7`. Framework and domain integrations ship as atomic optional extras (`[mcp]`, `[adk]`, `[text2sql]`) with zero mandatory coupling to `google-adk`, `mcp`, `sqlglot`, or `tiergate`, and zero `google-adk[eval]` transitive bloat.
+- **Framework-agnostic Guidance Runtime + generic `--target` evals:** Use `GuidanceRuntime` and sync/async `InvocationRecorder` directly in plain Python, evaluate any Python callable with `guidevault eval --target <pkg.mod:fn>`, serve strictly read-only MCP Resources/Prompts with `register_guidevault_mcp` + `wrap_mcp_client` across `mcp 1.x` and `mcp 2.x`, or attach `GuidevaultAdkPlugin` as a sibling Google ADK plugin with zero `session.state` mutation.
+- **Dynamic Oracles instead of brittle golden strings:** Compile a single parametric **Review Note** across a **Sweep Profile** into native ADK-compatible `evalsets/<card_id>.evalset.json` and `evalsets/<card_id>.checks.json`. Extend evaluation to any domain by registering a custom **Domain Pack** via `DomainPackRegistry` without modifying core `guidevault`.
+
+## Installation Matrix
+
+Once published (after Gate 0B release execution; see [docs/promotion-plan-v0.2.0.md](docs/promotion-plan-v0.2.0.md)), install only the layers you need:
+
+| Target | Install Recipe | Dependencies Added |
+| :--- | :--- | :--- |
+| **Core (Plain Python)** | `pip install guidevault` | `pydantic>=2.12,<3`, `pyyaml>=6.0.2,<7` |
+| **MCP Adapter** | `pip install 'guidevault[mcp]'` | Core + `mcp>=1.25,<3` (verified on `mcp 1.x` and `mcp 2.x`) |
+| **Google ADK Adapter** | `pip install 'guidevault[adk]'` | Core + `google-adk>=2.17,<3` (zero `google-adk[eval]`) |
+| **Text2SQL Domain Pack** | `pip install 'guidevault[text2sql]'` | Core + `sqlglot>=25.0` |
+| **Reference Text2SQL `demo_app`** | `pip install 'guidevault[adk,text2sql]' 'tiergate[adk]>=0.5.0,<0.6'` | ADK + Text2SQL + side-by-side `tiergate[adk]` (frozen reference: `tiergate[adk]==0.5.0`) |
+
+### Local Repository Environments (`uv`)
+
+Minimal 2-dependency core environment (zero optional extras, zero `tiergate`):
 
 ```sh
 uv sync --frozen --no-dev --no-group test --no-extra adk --no-extra mcp --no-extra text2sql
+```
+
+Isolated core-only unit test environment (`[dependency-groups].test`, zero optional extras, zero `tiergate`):
+
+```sh
+uv sync --frozen --no-dev --group test --no-extra adk --no-extra mcp --no-extra text2sql
 ```
 
 Full local development environment (all optional extras + dev tooling):
@@ -22,53 +47,80 @@ Full local development environment (all optional extras + dev tooling):
 make sync
 ```
 
-## Shipped Architecture & Capabilities (M1–M4)
+## Side-by-Side Pairing with `tiergate`
 
-1. **M1 — Guidance Vault, Approval Ledger & Sibling ADK Adapter (`ADR-0001`, `ADR-0002`)**
-   - Split-mutability 6-folder **Guidance Vault** (`world/`, `guidance/`, `retros/`, `inbox/`, CLI-owned `evalsets/`, and append-only `state/approvals.jsonl`) with `VAULT-RULES.md`.
-   - Canonical SHA-256 `spec_hash` verification over semantic frontmatter + normalized Markdown body; active **Guidance Card**s fail closed with `TAMPER_OR_UNAPPROVED` if unapproved, revoked, or edited on disk.
-   - Five fail-closed vault lint guards covering schema/IDs, approval freshness, parametric rules, clean-room hygiene, and path/symlink fences.
-   - Sibling `GuidevaultAdkPlugin` (`BasePlugin`) registered ahead of frozen `tiergate[adk]==0.5.0` via `App(plugins=[guidevault_plugin, tiergate_plugin])`, injecting hash-verified **Guidance Card**s in `before_model_callback` without mutating `session.state`.
+`guidevault` governs human-approved operating rules and evaluation, while companion library `tiergate` enforces tool-level runtime policies (`ADR-0002`, `ADR-0005`). Neither core `guidevault` nor `guidevault.adapters.*` imports `tiergate`. All pairing recipes live strictly on the `guidevault` side:
 
-2. **M2 — Sanitized Trace Capture, Static HTML Viewer & Review Note Seeder**
-   - `invocation_id`-keyed sanitized trace capture: `on_event_callback` buffers sanitized events in memory during an invocation; explicit `save_trace(...)` / `save_invocation_trace(...)` persists `state/traces/<invocation_id>.json`, and the trace loader reads `state/traces.jsonl` as a fallback when the per-invocation JSON file is absent.
-   - CSP-hardened, self-contained static HTML trace viewer (`state/traces/<invocation_id>.html`) and deterministic 5-section Obsidian **Review Note** seeder (`inbox/<slug>.md`) enforcing minimum-check and promotion-readiness rules.
+| Runtime Surface | Side-by-Side Composition | Install Recipe |
+| :--- | :--- | :--- |
+| **Plain Python** | `GuidanceRuntime` + `InvocationRecorder` alongside `tiergate.guard.ToolGuard` | `pip install guidevault 'tiergate>=0.5.0,<0.6'` |
+| **MCP** | `wrap_mcp_client` wrapped **outside** `TiergateMcpGate` (`wrap_mcp_client(gate.wrap_client_session(client), recorder)`) | `pip install 'guidevault[mcp]' 'tiergate[mcp]>=0.5.0,<0.6'` |
+| **Google ADK** | `GuidevaultAdkPlugin` registered **ahead** of `TiergateAdkPlugin` via `App(plugins=[guidevault_plugin, tiergate_plugin])` | `pip install 'guidevault[adk]' 'tiergate[adk]>=0.5.0,<0.6'` |
 
-3. **M3 — Deterministic Trace-to-Eval Compiler & Shared Eval Runner (`ADR-0003`)**
-   - Deterministic compiler transforming structured fenced YAML (`yaml invariants`, `yaml oracle`, and `Sweep Profile`s from `world/sweeps/`, Domain Packs, or inline blocks) into paired `evalsets/<card_id>.evalset.json` (native ADK `EvalSet` compatibility with zero `google-adk[eval]`) and `evalsets/<card_id>.checks.json`.
-   - Human-gated `promote` transition writing `guidance/`, `retros/`, `state/approvals.jsonl`, and `evalsets/` atomically and archiving the processed **Review Note** to `inbox/processed/`.
-   - Seven built-in domain-agnostic `core.*` **Property Invariant**s (`core.guidance_injected`, `core.tool_called`, `core.tool_forbidden`, `core.response_includes_pattern`, `core.response_excludes_pattern`, `core.no_tiergate_deny`, `core.session_state_unmutated`).
-   - Shared `guidevault eval` runner supporting offline JSONL trace replay (`--traces`) and core ADK `Runner` execution (`--app <pkg.mod:app>`) with strict exit codes (`0` PASS, `1` FAIL, `2` ERROR).
+## Zero-Key Offline Quickstarts
 
-4. **M4 — Isolated `guidevault[text2sql]` Domain Pack (`ADR-0004`)**
-   - Optional extra discovered lazily via the `guidevault.domain_packs` entry-point group (`text2sql`), AST-isolated from core `guidevault`.
-   - Deterministic pure-Python synthetic `acme_commerce` SQLite builder (`guidevault.packs.text2sql.fixture.build_acme_commerce_db`), clean-room **World Fact**s, starter **Sweep Profile**s (`commerce_standard`, `commerce_edge_cases`), and 4 seed scenarios (`seed_acme_vault`, `build_scenario_traces`).
-   - Eight strict `sql.*` **Property Invariant**s (6 `sqlglot` AST checks + 2 oracle-free result checks) and a 4-layer read-only `sql.sqlite_query` **Dynamic Oracle** (`--pack-option db_path=...`).
-   - Reference offline scripted ADK Text2SQL demo app (`guidevault.packs.text2sql.demo_app`) verified under zero-key perturbed-seed CI.
+Every script under `examples/` is self-contained, uses `TemporaryDirectory`, cleans up after itself, and runs 100% offline with `GEMINI_API_KEY=""`:
+
+| Script | Required Extras | What It Demonstrates |
+| :--- | :--- | :--- |
+| [examples/python_runtime_quickstart.py](examples/python_runtime_quickstart.py) | Core only (optional `tiergate`) | 2-dep `GuidanceRuntime`, `InvocationRecorder`, `guidevault eval --target`, and opt-in standalone-safe `ToolGuard` pairing |
+| [examples/mcp_guidance_quickstart.py](examples/mcp_guidance_quickstart.py) | `[mcp]` (optional `tiergate[mcp]`) | Read-only `register_guidevault_mcp` (`FastMCP` on `mcp 1.x` / `MCPServer` on `mcp 2.x`), `wrap_mcp_client`, and opt-in `TiergateMcpGate` pairing |
+| [examples/adk_tiergate_quickstart.py](examples/adk_tiergate_quickstart.py) | `[adk,text2sql]` + `tiergate[adk]` | `GuidevaultAdkPlugin` ahead of `TiergateAdkPlugin`, zero `session.state` mutation, adversarial write blocking, and perturbed-seed `sql.sqlite_query` evaluation |
+| [examples/custom_pack_quickstart.py](examples/custom_pack_quickstart.py) | Core only | Minimal domain-agnostic custom **Domain Pack** (`InvariantChecker`, `DynamicOracleRunner`, `SweepProfile`) registered via `DomainPackRegistry` without touching core `guidevault` |
+
+Run all four quickstarts offline from a synced environment:
+
+```sh
+GEMINI_API_KEY="" uv run --no-sync python examples/python_runtime_quickstart.py
+GEMINI_API_KEY="" uv run --no-sync python examples/mcp_guidance_quickstart.py
+GEMINI_API_KEY="" uv run --no-sync python examples/adk_tiergate_quickstart.py
+GEMINI_API_KEY="" uv run --no-sync python examples/custom_pack_quickstart.py
+```
+
+## Canonical Concepts and Architecture
+
+`guidevault` uses 11 canonical terms defined in [GLOSSARY.md](GLOSSARY.md):
+
+1. **Knowledge & Approval:** **Guidance Vault**, **Guidance Card**, **World Fact**, **Incident Retro**, and **Approval Record**.
+2. **Evaluation & Extensibility:** **Review Note**, **Property Invariant**, **Dynamic Oracle**, **Domain Pack**, and **Sweep Profile**.
+3. **Runtime:** **Guidance Runtime**.
+
+Locked architectural decisions:
+
+- [ADR-0001](docs/adr/0001-split-mutability-vault-and-hash-gated-approvals.md): Split-mutability **Guidance Vault** and SHA-256 hash-gated **Approval Record**s.
+- [ADR-0002](docs/adr/0002-sibling-adk-plugin-ahead-of-frozen-tiergate.md): Sibling `GuidevaultAdkPlugin` registered ahead of frozen `tiergate` with zero `session.state` mutation.
+- [ADR-0003](docs/adr/0003-paired-adk-evalset-and-checks-via-core-runner.md): Paired native ADK `EvalSet` + `checks.json` evaluated via core runners with zero `google-adk[eval]`.
+- [ADR-0004](docs/adr/0004-isolated-text2sql-pack-and-reexecuted-sqlite-oracle.md): AST-isolated `guidevault[text2sql]` **Domain Pack** and 4-layer read-only `sql.sqlite_query` **Dynamic Oracle**.
+- [ADR-0005](docs/adr/0005-decoupled-core-python-runtime-and-mcp-adapter.md): 2-dependency core decoupling, framework-agnostic **Guidance Runtime**, `eval --target`, and read-only MCP adapter.
+
+Additional release documentation:
+
+- Engineering specification: [docs/specs/v0.2.0-runtime-mcp-public-launch.md](docs/specs/v0.2.0-runtime-mcp-public-launch.md)
+- Pre-release offline audit: [docs/audit-v0.2.0.md](docs/audit-v0.2.0.md)
+- Staged Gate 0A/0B promotion plan: [docs/promotion-plan-v0.2.0.md](docs/promotion-plan-v0.2.0.md)
 
 ## End-to-End CLI Workflow
 
-Every subcommand and flag below is provided by `guidevault` (`guidevault --help`). Either activate the synced `.venv` (for example, `source .venv/bin/activate`) or prefix each `guidevault` command with `uv run --no-sync`:
+Every subcommand below is exposed by `guidevault` (`guidevault --help`). Prefix with `uv run --no-sync` or activate `.venv`:
 
-1. **Initialize a Guidance Vault** (or seed the synthetic Text2SQL demo vault when `[text2sql]` is installed):
+1. **Initialize a Guidance Vault**:
+
+   `guidevault init` creates the split-mutability directory skeleton along with `VAULT-RULES.md` and an empty append-only `state/approvals.jsonl` ledger (even when `guidevault[text2sql]` is installed):
 
    ```sh
    guidevault init ./my-vault
    ```
 
-   Optional synthetic `acme_commerce` demo seeding (requires `--extra text2sql`):
+   To populate a synthetic Text2SQL demo vault instead (requires `guidevault[text2sql]`), call `guidevault.packs.text2sql.scenarios.seed_acme_vault`:
 
    ```sh
    uv run --no-sync python -c "
-   from guidevault.packs.text2sql.fixture import build_acme_commerce_db
-   from guidevault.packs.text2sql.scenarios import build_scenario_traces, seed_acme_vault
-   vault = seed_acme_vault('./tmp-acme-vault')
-   db = build_acme_commerce_db('./tmp-acme-db/acme_commerce.sqlite', seed=42)
-   build_scenario_traces(vault, db, mode='passing', output_path='./tmp-acme-traces.jsonl')
+   from guidevault.packs.text2sql.scenarios import seed_acme_vault
+   seed_acme_vault('./tmp-acme-vault', promote_all=True, approved_by='sme_alice')
    "
    ```
 
-2. **Approve or revoke a Guidance Card** (human-gated append-only `state/approvals.jsonl`):
+2. **Approve or revoke a Guidance Card** (append-only `state/approvals.jsonl`):
 
    ```sh
    guidevault approve <card_id_or_path> --vault ./my-vault --by @sme_reviewer --note "Approved rule"
@@ -81,7 +133,7 @@ Every subcommand and flag below is provided by `guidevault` (`guidevault --help`
    guidevault lint ./my-vault
    ```
 
-4. **Render a persisted trace and seed an Obsidian Review Note draft**:
+4. **Render a sanitized HTML trace and seed a 5-section Review Note draft**:
 
    ```sh
    guidevault trace review <invocation_id> --vault ./my-vault --slug <slug> \
@@ -89,67 +141,61 @@ Every subcommand and flag below is provided by `guidevault` (`guidevault --help`
      --tag <tag> --prompt-template "<prompt with {{param}}>" --sweep-profile <profile>
    ```
 
-5. **Author the drafted Review Note in `inbox/<slug>.md`**:
+5. **Author the seeded Review Note in `inbox/<slug>.md`**:
 
-   Before compiling or promoting the seeded draft, edit `inbox/<slug>.md` to fill in:
-   - **Section 2 (`General rule`)**: the parametric, filter- and time-invariant operating rule.
-   - **Structured checks**: at least one fenced `yaml invariants` block in Section 3 and/or a fenced `yaml oracle` block in Section 4.
-   - **Sweep Profile**: a resolvable **Sweep Profile** in `world/sweeps/<name>.yaml`, an installed **Domain Pack**, or an inline fenced YAML block binding every `{{param}}` / `:param` placeholder.
-   - **Section 5 (`Human sign-off`)**: Identify the reviewer and complete all three checklist items (`- [x]`) in the seeded draft.
+   Compiling or promoting the bare seeded skeleton fails closed with exit code `2` until you author the required sections in `inbox/<slug>.md`:
+   - **Section 2 (`General rule`)**: write the non-empty, parametric, filter- and time-invariant operating rule.
+   - **Structured checks**: add at least one fenced `yaml invariants` block in Section 3 and/or a fenced `yaml oracle` block in Section 4.
+   - **Sweep Profile**: ensure the named **Sweep Profile** resolves in `world/sweeps/<profile>.yaml`, an installed **Domain Pack**, or an inline fenced YAML block binding every `{{param}}` / `:param` placeholder.
+   - **Section 5 (`Human sign-off`)**: identify the reviewer and check all three readiness boxes (`- [x]`).
 
-6. **Dry-run compile the authored Review Note, then promote it** (human-gated transition to `guidance/`, `retros/`, `state/approvals.jsonl`, and `evalsets/`):
+6. **Dry-run compile and human-gated promote**:
 
    ```sh
    guidevault compile inbox/<slug>.md --vault ./my-vault --dry-run
    guidevault promote inbox/<slug>.md --vault ./my-vault --by @sme_reviewer --note "Verified checks"
    ```
 
-   Recompile existing `evalsets/` (or synchronize `card_spec_hash` after a re-approval) without modifying `guidance/` or `state/approvals.jsonl`:
-
-   ```sh
-   guidevault compile --card <card_id> --vault ./my-vault [--sync-hash] [--dry-run]
-   guidevault compile --all --vault ./my-vault [--sync-hash] [--dry-run]
-   ```
-
-7. **Evaluate compiled evalsets** via offline JSONL replay (`--traces`) or an ADK `App` (`--app`):
+7. **Evaluate compiled evalsets** across offline trace replay (`--traces`), plain Python callables (`--target`), or Google ADK apps (`--app`):
 
    ```sh
    # Offline JSONL trace replay (zero network, zero API key)
-   GEMINI_API_KEY="" guidevault eval --vault ./tmp-acme-vault --all \
-     --traces ./tmp-acme-traces.jsonl \
-     --pack-option db_path=./tmp-acme-db/acme_commerce.sqlite \
-     --run-id offline_replay
+   GEMINI_API_KEY="" guidevault eval --vault ./my-vault --all \
+     --traces ./traces.jsonl --run-id offline_replay
 
-   # Single card evaluation with explicit report output path
-   GEMINI_API_KEY="" guidevault eval --vault ./tmp-acme-vault \
-     --card net_revenue_top_customers \
-     --traces ./tmp-acme-traces.jsonl \
-     --pack-option db_path=./tmp-acme-db/acme_commerce.sqlite \
-     --output state/reports/net_revenue.json
+   # Plain Python callable runner (2-dep core, zero ADK)
+   GEMINI_API_KEY="" guidevault eval --vault ./my-vault --all \
+     --target my_pkg.runner:evaluate_case --run-id target_eval
 
-   # Opt-in core ADK Runner execution against a Python <pkg.mod:app> target
+   # Core Google ADK Runner (requires guidevault[adk])
    guidevault eval --vault ./my-vault --all --app my_agent.app:app
    ```
 
 ## Offline vs. Opt-In Live Model Provenance
 
-- **100% Offline Verification:** All repository checks, unit/integration tests, and perturbed-seed Text2SQL evaluations run completely offline with `GEMINI_API_KEY=""`, socket-blocked pytest, and zero live LLM calls. No live Gemini runs have been executed in CI.
-- **Opt-In Live Execution:** Running `guidevault eval --app <pkg.mod:app>` against a live Gemini-backed ADK `App` is strictly opt-in for external users supplying their own application module and runtime credentials outside this repository's offline CI. Never commit `.env` files, API keys, or binary `.sqlite`/`.db` files.
+- **100% Offline Verification:** All CI checks, unit/integration suites, dual-major MCP SDK checks (`mcp 1.x` and `mcp 2.x`), quickstarts, and perturbed-seed Text2SQL evaluations run completely offline with `GEMINI_API_KEY=""`, socket-blocked pytest, and zero live LLM calls.
+- **Opt-In Live Execution:** Running `guidevault eval --app <pkg.mod:app>` or `--target <pkg.mod:fn>` against a live model is strictly opt-in outside offline CI. Never commit `.env` files, API keys, or binary `.sqlite`/`.db` files.
 
 ## Local Offline Verification
 
-Run the full offline verification suite (`ruff check`, `ruff format --check`, strict `pyright`, `check_imports`, `check_cleanroom`, and socket-blocked `pytest` with `GEMINI_API_KEY=""`):
+Run the full offline gate (`ruff check`, `ruff format --check`, strict `pyright`, `scripts/check_imports.py`, `scripts/check_cleanroom.py`, and socket-blocked `pytest`):
 
 ```sh
 make sync
 make check
 ```
 
-Verify minimal 2-dependency core isolation (zero `google-adk`, `sqlglot`, `tiergate`, or `mcp`):
+Verify isolated 2-dependency core unit tests (zero `google-adk`, `sqlglot`, `tiergate`, or `mcp`):
 
 ```sh
-uv sync --frozen --no-dev --no-group test --no-extra adk --no-extra mcp --no-extra text2sql
-uv run --no-sync python -c "import importlib.util, guidevault; assert importlib.util.find_spec('google') is None or importlib.util.find_spec('google.adk') is None; assert importlib.util.find_spec('sqlglot') is None; assert importlib.util.find_spec('tiergate') is None; assert importlib.util.find_spec('mcp') is None"
+uv sync --frozen --no-dev --group test --no-extra adk --no-extra mcp --no-extra text2sql
+GEMINI_API_KEY="" uv run --no-sync pytest
+```
+
+Verify dual-major offline MCP SDK compatibility (`mcp 1.x` and `mcp 2.x` + `tiergate[mcp]`):
+
+```sh
+uv run --no-sync python scripts/verify_mcp_dual_major.py
 ```
 
 Run all local pre-commit hooks:

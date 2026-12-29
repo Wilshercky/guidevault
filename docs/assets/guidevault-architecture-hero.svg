@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 430" width="1120" height="430" role="img" aria-labelledby="gv-hero-title gv-hero-desc">
+  <title id="gv-hero-title">guidevault v0.2.0 Architecture Overview</title>
+  <desc id="gv-hero-desc">Closed-loop workflow from Guidance Vault through SHA-256 Approval to Guidance Runtime (Python, MCP, ADK) and Dynamic Oracle Eval, feeding sanitized traces and Review Notes back into the vault.</desc>
+  <defs>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1 L 9 5 L 1 9 z" fill="#0F766E"/>
+    </marker>
+  </defs>
+
+  <!-- High-contrast light card frame readable on both GitHub light and dark themes -->
+  <rect x="6" y="6" width="1108" height="418" rx="18" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2"/>
+  <rect x="6" y="6" width="1108" height="62" rx="18" fill="#F8FAFC"/>
+  <rect x="6" y="50" width="1108" height="18" fill="#F8FAFC"/>
+  <line x1="6" y1="68" x2="1114" y2="68" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="34" y="34" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#0F172A">guidevault</text>
+  <text x="148" y="34" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="500" fill="#475569">2-Dep Core (pydantic, pyyaml) | Hash-Gated Guidance Vault | Python, MCP, and Google ADK</text>
+  <rect x="916" y="20" width="174" height="28" rx="14" fill="#CCFBF1" stroke="#14B8A6" stroke-width="1.2"/>
+  <text x="1003" y="39" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#0F766E">v0.2.0 | offline CI</text>
+  <text x="34" y="56" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#64748B">Human-approved operating rules kept separate from tool-policy enforcement (optional companion: tiergate)</text>
+
+  <!-- Stage 1: Guidance Vault -->
+  <g id="stage-vault">
+    <rect x="30" y="96" width="218" height="222" rx="12" fill="#F0FDFA" stroke="#0D9488" stroke-width="1.8"/>
+    <rect x="30" y="96" width="218" height="36" rx="12" fill="#0F766E"/>
+    <rect x="30" y="120" width="218" height="12" fill="#0F766E"/>
+    <text x="139" y="119" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#FFFFFF">1. Guidance Vault</text>
+
+    <text x="46" y="156" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#0F766E">guidance/</text>
+    <text x="46" y="172" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Parametric Guidance Cards</text>
+
+    <text x="46" y="198" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#0F766E">world/</text>
+    <text x="46" y="214" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">World Facts + Sweep Profiles</text>
+
+    <text x="46" y="240" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#0F766E">inbox/ &amp; retros/</text>
+    <text x="46" y="256" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Review Notes &amp; Incident Retros</text>
+
+    <text x="46" y="282" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#0F766E">evalsets/</text>
+    <text x="46" y="298" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Compiled EvalSet + checks.json</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="250" y1="207" x2="286" y2="207" stroke="#475569" stroke-width="2.2" marker-end="url(#arrow-slate)"/>
+
+  <!-- Stage 2: SHA-256 Approval -->
+  <g id="stage-approval">
+    <rect x="292" y="96" width="214" height="222" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.8"/>
+    <rect x="292" y="96" width="214" height="36" rx="12" fill="#1D4ED8"/>
+    <rect x="292" y="120" width="214" height="12" fill="#1D4ED8"/>
+    <text x="399" y="119" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#FFFFFF">2. SHA-256 Approval</text>
+
+    <text x="308" y="156" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#1E40AF">state/approvals.jsonl</text>
+    <text x="308" y="173" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Append-only Approval Records</text>
+
+    <rect x="308" y="190" width="182" height="54" rx="8" fill="#FFFFFF" stroke="#93C5FD" stroke-width="1.2"/>
+    <text x="399" y="210" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#1E3A8A">spec_hash = sha256(...)</text>
+    <text x="399" y="229" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#475569">Per-call active card gate</text>
+
+    <rect x="308" y="256" width="182" height="46" rx="8" fill="#FEF2F2" stroke="#FCA5A5" stroke-width="1.2"/>
+    <text x="399" y="275" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" fill="#B91C1C">TAMPER_OR_UNAPPROVED</text>
+    <text x="399" y="292" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#7F1D1D">Fail-closed before execution</text>
+  </g>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="508" y1="207" x2="544" y2="207" stroke="#475569" stroke-width="2.2" marker-end="url(#arrow-slate)"/>
+
+  <!-- Stage 3: Guidance Runtime (Python / MCP / ADK) -->
+  <g id="stage-runtime">
+    <rect x="550" y="96" width="268" height="222" rx="12" fill="#EEF2FF" stroke="#4F46E5" stroke-width="1.8"/>
+    <rect x="550" y="96" width="268" height="36" rx="12" fill="#4338CA"/>
+    <rect x="550" y="120" width="268" height="12" fill="#4338CA"/>
+    <text x="684" y="119" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#FFFFFF">3. Guidance Runtime</text>
+
+    <!-- Python card -->
+    <rect x="566" y="144" width="236" height="42" rx="8" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+    <text x="578" y="162" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#312E81">Python Core</text>
+    <text x="578" y="178" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#475569">GuidanceRuntime + Recorder</text>
+
+    <!-- MCP card -->
+    <rect x="566" y="194" width="236" height="42" rx="8" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+    <text x="578" y="212" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#312E81">MCP Adapter [mcp]</text>
+    <text x="578" y="228" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#475569">Read-only URIs + wrap_mcp_client</text>
+
+    <!-- ADK card -->
+    <rect x="566" y="244" width="236" height="42" rx="8" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+    <text x="578" y="262" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#312E81">ADK Adapter [adk]</text>
+    <text x="578" y="278" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#475569">GuidevaultAdkPlugin (stateless)</text>
+
+    <text x="684" y="305" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#4338CA">Optional side-by-side policy gate: tiergate</text>
+  </g>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="820" y1="207" x2="856" y2="207" stroke="#475569" stroke-width="2.2" marker-end="url(#arrow-slate)"/>
+
+  <!-- Stage 4: Dynamic Oracle Eval -->
+  <g id="stage-eval">
+    <rect x="862" y="96" width="228" height="222" rx="12" fill="#ECFDF5" stroke="#059669" stroke-width="1.8"/>
+    <rect x="862" y="96" width="228" height="36" rx="12" fill="#047857"/>
+    <rect x="862" y="120" width="228" height="12" fill="#047857"/>
+    <text x="976" y="119" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#FFFFFF">4. Dynamic Oracle Eval</text>
+
+    <text x="878" y="156" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#065F46">guidevault eval</text>
+    <text x="878" y="173" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#334155">--traces | --target | --app</text>
+
+    <rect x="878" y="188" width="196" height="52" rx="8" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.2"/>
+    <text x="890" y="207" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#065F46">Property Invariants</text>
+    <text x="890" y="224" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#475569">7 core.* + Domain Pack checks</text>
+
+    <rect x="878" y="250" width="196" height="52" rx="8" fill="#FFFFFF" stroke="#A7F3D0" stroke-width="1.2"/>
+    <text x="890" y="269" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" fill="#065F46">Dynamic Oracles</text>
+    <text x="890" y="286" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" fill="#475569">Perturbed seeds + custom packs</text>
+  </g>
+
+  <!-- Closed feedback loop bottom bar (split dashed segments stop cleanly at pill edges) -->
+  <path d="M 976 320 L 976 368 L 910 368" fill="none" stroke="#0F766E" stroke-width="2" stroke-dasharray="6 4"/>
+  <path d="M 210 368 L 139 368 L 139 326" fill="none" stroke="#0F766E" stroke-width="2" stroke-dasharray="6 4" marker-end="url(#arrow-teal)"/>
+  <rect x="210" y="348" width="700" height="40" rx="20" fill="#F8FAFC" stroke="#0D9488" stroke-width="1.4"/>
+  <text x="560" y="372" text-anchor="middle" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#0F172A">Closed Loop: HTML Trace -&gt; Review Note -&gt; Human-Gated Promote -&gt; Guidance Vault</text>
+</svg>

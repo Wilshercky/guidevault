@@ -57,7 +57,7 @@ def test_rejects_dynamic_import_module(tmp_path: Path) -> None:
 
 
 def test_allows_imports_inside_packs_directory(tmp_path: Path) -> None:
-    _make_core_file(tmp_path, "__init__.py", "__version__ = '0.1.1'\n")
+    _make_core_file(tmp_path, "__init__.py", "__version__ = '0.2.0'\n")
     _make_core_file(tmp_path, "packs/text2sql/__init__.py", "import sqlite3\nimport sqlglot\n")
     assert check_source_tree(tmp_path) == []
 
@@ -84,7 +84,7 @@ def test_rejects_all_forbidden_core_framework_and_pack_imports(tmp_path: Path) -
 
 def test_adapter_boundary_isolation_rules(tmp_path: Path) -> None:
     # Valid adapter boundaries pass cleanly
-    _make_core_file(tmp_path, "__init__.py", "__version__ = '0.1.1'\n")
+    _make_core_file(tmp_path, "__init__.py", "__version__ = '0.2.0'\n")
     _make_core_file(tmp_path, "adapters/__init__.py", "__all__: list[str] = []\n")
     _make_core_file(
         tmp_path,

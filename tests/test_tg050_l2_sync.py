@@ -16,8 +16,8 @@ from guidevault.models import CaseRunRecord, CheckVerdict
 from tests._optional_deps import has_google_adk, has_sqlglot, has_tiergate
 
 
-def test_version_0_1_1_and_tiergate_0_5_0() -> None:
-    assert guidevault.__version__ == "0.1.1"
+def test_version_0_2_0_and_tiergate_0_5_0() -> None:
+    assert guidevault.__version__ == "0.2.0"
     if has_tiergate():
         assert importlib.metadata.version("tiergate") == "0.5.0"
     if has_google_adk():
