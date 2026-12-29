@@ -1656,3 +1656,216 @@ def test_r1_n2_unprintable_target_exception_becomes_structured_error_row(
     assert report.errored == 2
     assert all(r.check_id == "target_execution" for r in report.results)
     assert all("_Unprintable" in r.message for r in report.results)
+
+
+# ---------------------------------------------------------------------------
+# 6. PR #19 Round-2 Astra Closure Regressions (B3, B4, N3)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_b3_copied_model_undeclared_vars_top_level_and_nested_rejected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault, _, _ = _setup_promoted_target_vault(tmp_path, with_oracle=False)
+
+    def _build_valid(case: CompiledEvalCaseSpec, rt: GuidanceRuntime) -> CaseRunRecord:
+        with rt.record(eval_id=case.eval_id) as rec:
+            rec.inject_system_prompt("", case.user_prompt)
+            rec.record_session_state({})
+            rec.record_final_response("net revenue")
+        return rec.to_case_record()
+
+    def _top_level_extra_copy(case: CompiledEvalCaseSpec, rt: GuidanceRuntime) -> CaseRunRecord:
+        rec = _build_valid(case, rt)
+        if case.slice_id == "emea":
+            copied = rec.model_copy(update={"api_key": "fixture_only_value"})
+            assert "api_key" in vars(copied)
+            assert copied.model_extra is None
+            return copied
+        return rec
+
+    def _nested_extra_copy(case: CompiledEvalCaseSpec, rt: GuidanceRuntime) -> CaseRunRecord:
+        rec = _build_valid(case, rt)
+        if case.slice_id == "emea":
+            bad_ref = rec.injected_cards[0].model_copy(update={"extra": 42})
+            return rec.model_copy(update={"injected_cards": (bad_ref,)})
+        return rec
+
+    _register_ephemeral_module(
+        monkeypatch,
+        "_r2_b3_mod",
+        {
+            "instance": _top_level_extra_copy,
+            "nested": _nested_extra_copy,
+        },
+    )
+
+    for mode in ("instance", "nested"):
+        rc = cli_main(
+            [
+                "eval",
+                "--vault",
+                str(vault),
+                "--target",
+                f"_r2_b3_mod:{mode}",
+                "--run-id",
+                f"r2_b3_{mode}",
+            ]
+        )
+        stderr_text = capsys.readouterr().err
+        report_raw = (vault / "state" / "reports" / f"r2_b3_{mode}.json").read_text(
+            encoding="utf-8"
+        )
+        report_data = json.loads(report_raw)
+        assert rc == int(EvalExitCode.ERROR), (mode, report_data)
+        assert report_data["passed"] == 3, (mode, report_data)
+        assert report_data["errored"] == 1, (mode, report_data)
+        assert "fixture_only_value" not in stderr_text
+        assert "fixture_only_value" not in report_raw
+        err_rows = [r for r in report_data["results"] if r["verdict"] == "ERROR"]
+        assert len(err_rows) == 1
+        assert err_rows[0]["check_id"] == "target_execution"
+        assert "extra_forbidden" in err_rows[0]["message"]
+
+
+def test_r2_b4_raised_validation_errors_and_module_eval_runtime_error_sanitized(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    vault, _, _ = _setup_promoted_target_vault(tmp_path, with_oracle=False)
+
+    # 1. Target directly raising CaseRunRecord.model_validate(..., api_key="fixture_only_value")
+    def _raises_validation_target(
+        case: CompiledEvalCaseSpec,
+        rt: GuidanceRuntime,
+    ) -> CaseRunRecord:
+        with rt.record(eval_id=case.eval_id) as rec:
+            rec.inject_system_prompt("", case.user_prompt)
+            rec.record_session_state({})
+            rec.record_final_response("net revenue")
+        record = rec.to_case_record()
+        if case.slice_id == "emea":
+            payload = dict(record.model_dump())
+            payload["api_key"] = "fixture_only_value"
+            return CaseRunRecord.model_validate(payload)
+        return record
+
+    _register_ephemeral_module(
+        monkeypatch,
+        "_r2_b4_raised_mod",
+        {"run_case": _raises_validation_target},
+    )
+    rc_raised = cli_main(
+        [
+            "eval",
+            "--vault",
+            str(vault),
+            "--target",
+            "_r2_b4_raised_mod:run_case",
+            "--run-id",
+            "r2_b4_raised",
+        ]
+    )
+    err_raised = capsys.readouterr().err
+    report_path = vault / "state" / "reports" / "r2_b4_raised.json"
+    report_raw = report_path.read_text(encoding="utf-8")
+    report_data = json.loads(report_raw)
+    assert rc_raised == int(EvalExitCode.ERROR)
+    assert report_data["passed"] == 3
+    assert report_data["errored"] == 1
+    assert "fixture_only_value" not in err_raised
+    assert "fixture_only_value" not in report_raw
+    assert "extra_forbidden" in report_raw
+
+    # 2. Imported target module raising ValidationError at import time -> no report, no raw value
+    mod_dir = tmp_path / "r2_b4_mods"
+    mod_dir.mkdir()
+    (mod_dir / "_r2_b4_invalid_import.py").write_text(
+        "from guidevault import CaseRunRecord\n"
+        'CaseRunRecord(eval_id="a", invocation_id="i", user_prompt="test", '
+        'api_key="fixture_only_value")\n',
+        encoding="utf-8",
+    )
+    (mod_dir / "_r2_b4_raises_gv.py").write_text(
+        'from guidevault.errors import EvalRuntimeError\nraise EvalRuntimeError("orchid_marker")\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "path", [str(mod_dir), *sys.path])
+
+    rc_import = cli_main(
+        [
+            "eval",
+            "--vault",
+            str(vault),
+            "--target",
+            "_r2_b4_invalid_import:run",
+            "--run-id",
+            "r2_b4_resolution",
+        ]
+    )
+    err_import = capsys.readouterr().err
+    assert rc_import == int(EvalExitCode.ERROR)
+    assert not (vault / "state" / "reports" / "r2_b4_resolution.json").exists()
+    assert "fixture_only_value" not in err_import
+    assert "extra_forbidden" in err_import
+
+    # 3. Imported module raising EvalRuntimeError("orchid_marker") under runtime denylist
+    rt = GuidanceRuntime(vault, extra_denylist=("orchid_marker",))
+    with pytest.raises(EvalRuntimeError) as exc_info:
+        run_target_eval(vault, "_r2_b4_raises_gv:fn", [], runtime=rt)
+    assert "orchid_marker" not in str(exc_info.value)
+    assert "[REDACTED]" in str(exc_info.value)
+
+
+def test_r2_n3_legacy_traces_driver_preserves_v011_run_id_and_repeated_card_behavior(
+    tmp_path: Path,
+) -> None:
+    vault, spec_hash, reg = _setup_promoted_target_vault(tmp_path, with_oracle=False)
+    traces_file = tmp_path / "legacy_input.jsonl"
+    from guidevault.models import InjectedCardRef
+
+    lines: list[str] = []
+    for slice_id, region in (("emea", "EMEA"), ("apac", "APAC")):
+        rec = CaseRunRecord(
+            eval_id=f"card_m6_rev__{slice_id}",
+            invocation_id=f"inv_leg_{slice_id}",
+            params={"region": region},
+            user_prompt=f"Compute net revenue for {region}.",
+            injected_cards=(InjectedCardRef(card_id="card_m6_rev", spec_hash=spec_hash),),
+            final_response="Computed net revenue.",
+            session_state_empty=True,
+        )
+        lines.append(rec.model_dump_json())
+    traces_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # 1. Default replay: exit 0, 6 passed, 1 card_id
+    rep_default = evaluate_vault_checks(vault, traces_path=traces_file, registry=reg)
+    assert rep_default.exit_code is EvalExitCode.PASS
+    assert rep_default.passed == 6
+    assert len(rep_default.card_ids) == 1
+
+    # 2. Legacy padded run_id accepted & normalized on --traces
+    rep_padded = evaluate_vault_checks(
+        vault,
+        traces_path=traces_file,
+        registry=reg,
+        run_id=" padded ",
+    )
+    assert rep_padded.exit_code is EvalExitCode.PASS
+    assert rep_padded.passed == 6
+    assert len(rep_padded.card_ids) == 1
+    assert rep_padded.run_id == "padded"
+
+    # 3. Legacy repeated card_ids evaluated as in v0.1.1 (12 passed, 2 card_ids)
+    rep_dup = evaluate_vault_checks(
+        vault,
+        traces_path=traces_file,
+        registry=reg,
+        card_ids=["card_m6_rev", "card_m6_rev"],
+    )
+    assert rep_dup.exit_code is EvalExitCode.PASS
+    assert rep_dup.passed == 12
+    assert len(rep_dup.card_ids) == 2

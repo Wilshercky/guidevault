@@ -179,14 +179,6 @@ def run_adk_app_eval(
     return _adapter_run_adk_app_eval(app_spec, checks_list)
 
 
-def _safe_exception_message(exc: BaseException) -> str:
-    """Format an exception message safely even if exc.__str__() itself raises."""
-    try:
-        return str(exc)
-    except Exception:
-        return f"{type(exc).__name__}: <unprintable exception>"
-
-
 def _format_safe_validation_error(
     exc: ValidationError,
     *,
@@ -210,12 +202,32 @@ def _format_safe_validation_error(
     return "; ".join(parts)
 
 
+def _safe_exception_message(
+    exc: BaseException,
+    *,
+    extra_denylist: Sequence[str] = (),
+) -> str:
+    """Format an exception message safely without leaking ValidationError inputs or crashing."""
+    if isinstance(exc, ValidationError):
+        return _format_safe_validation_error(exc, extra_denylist=extra_denylist)
+    try:
+        raw_msg = str(exc)
+    except Exception:
+        raw_msg = f"{type(exc).__name__}: <unprintable exception>"
+    return sanitize_trace_text(raw_msg, extra_denylist=extra_denylist)
+
+
 def _detach_value(val: Any) -> Any:
     """Recursively detach Pydantic models and containers into fresh plain Python structures."""
     if isinstance(val, BaseModel):
         detached: dict[str, Any] = {}
         for field_name in type(val).model_fields:
             detached[field_name] = _detach_value(getattr(val, field_name))
+        for raw_key, raw_val in vars(val).items():
+            if raw_key.startswith(("__pydantic", "__private")):
+                continue
+            if raw_key not in detached:
+                detached[raw_key] = _detach_value(raw_val)
         extras = getattr(val, "__pydantic_extra__", None)
         if isinstance(extras, Mapping):
             for extra_k, extra_v in cast(Mapping[Any, Any], extras).items():
@@ -225,6 +237,8 @@ def _detach_value(val: Any) -> Any:
         return {copy.deepcopy(k): _detach_value(v) for k, v in cast(Mapping[Any, Any], val).items()}
     if isinstance(val, (list, tuple)):
         return [_detach_value(item) for item in cast(Sequence[Any], val)]
+    if isinstance(val, (set, frozenset)):
+        return [_detach_value(item) for item in cast(set[Any] | frozenset[Any], val)]
     return copy.deepcopy(val)
 
 
@@ -258,20 +272,19 @@ def _load_target_callable(
             "Invalid --target specifier: module and attribute must be non-empty."
         )
 
+    attr_parts = attr_path.split(".")
+    if any(not part for part in attr_parts):
+        raise EvalRuntimeError("Invalid --target specifier: empty attribute segment.")
+
     redacted_spec = sanitize_trace_text(target_spec, extra_denylist=extra_denylist)
     try:
         obj: Any = importlib.import_module(mod_name)
-        for part in attr_path.split("."):
-            if not part:
-                raise EvalRuntimeError("Invalid --target specifier: empty attribute segment.")
+        for part in attr_parts:
             obj = getattr(obj, part)
-    except (GuidevaultError, asyncio.CancelledError, KeyboardInterrupt, SystemExit):
+    except (TamperOrUnapprovedError, asyncio.CancelledError, KeyboardInterrupt, SystemExit):
         raise
     except Exception as exc:
-        safe_exc = sanitize_trace_text(
-            _safe_exception_message(exc),
-            extra_denylist=extra_denylist,
-        )
+        safe_exc = _safe_exception_message(exc, extra_denylist=extra_denylist)
         raise EvalRuntimeError(
             f"Unable to load target callable {redacted_spec!r}: {safe_exc}"
         ) from None
@@ -421,9 +434,12 @@ def run_target_eval(
                 ):
                     raise
                 except Exception as exc:
+                    safe_detail = _safe_exception_message(
+                        exc,
+                        extra_denylist=active_runtime.extra_denylist,
+                    )
                     safe_msg = sanitize_trace_text(
-                        f"Target execution failed for {case.eval_id!r}: "
-                        f"{_safe_exception_message(exc)}",
+                        f"Target execution failed for {case.eval_id!r}: {safe_detail}",
                         extra_denylist=active_runtime.extra_denylist,
                     )
                     error_results.append(
@@ -685,7 +701,7 @@ def _resolve_fenced_output_path(
     vault_root: Path,
     *,
     output_path: Path | str | None,
-    validated_run_id: str | None,
+    run_id: str | None,
 ) -> Path | None:
     root_resolved = vault_root.resolve()
     if output_path is not None:
@@ -709,8 +725,12 @@ def _resolve_fenced_output_path(
             )
         return validated
 
-    if validated_run_id is not None:
-        rel = PurePosixPath("state", "reports", f"{validated_run_id}.json").as_posix()
+    if run_id is not None:
+        try:
+            safe_run_id = validate_safe_identifier(run_id, "run_id")
+        except ValueError as exc:
+            raise PathFenceViolationError(f"Path fence violation: {exc}") from exc
+        rel = PurePosixPath("state", "reports", f"{safe_run_id}.json").as_posix()
         return validate_review_note_relpath_on_disk(
             root_resolved,
             rel,
@@ -752,22 +772,26 @@ def evaluate_vault_checks(
     if not root_resolved.is_dir():
         raise EvalRuntimeError(f"Vault root directory does not exist: {root_resolved}")
 
-    # Step 1: Validate run_id (always, even when output_path is set) and output path fence
-    validated_run_id = _validate_raw_run_id(run_id) if run_id is not None else None
+    # Step 1: Validate run_id strictly on --target (even when output_path is set) and fence output
+    strict_target_run_id = (
+        _validate_raw_run_id(run_id) if (target_spec is not None and run_id is not None) else None
+    )
     resolved_report_path = _resolve_fenced_output_path(
         root_resolved,
         output_path=output_path,
-        validated_run_id=validated_run_id,
+        run_id=strict_target_run_id if target_spec is not None else run_id,
     )
 
     # Step 2 (--target): Mandatory SHA-256 verification BEFORE freshness checks,
     # Domain Pack loading, or user target import.
     if target_spec is not None:
         load_verified_active_cards(root_resolved)
+        target_ids = (
+            tuple(dict.fromkeys(card_ids)) if card_ids else list_compiled_card_ids(root_resolved)
+        )
+    else:
+        target_ids = tuple(card_ids) if card_ids else list_compiled_card_ids(root_resolved)
 
-    target_ids = (
-        tuple(dict.fromkeys(card_ids)) if card_ids else list_compiled_card_ids(root_resolved)
-    )
     if not target_ids:
         raise EvalRuntimeError("No compiled evalsets/*.checks.json files found to evaluate.")
 
@@ -780,7 +804,8 @@ def evaluate_vault_checks(
         evaluator.prevalidate_checks(checks)
         checks_list.append(checks)
 
-    _validate_unique_sweep_eval_ids(checks_list)
+    if target_spec is not None:
+        _validate_unique_sweep_eval_ids(checks_list)
 
     driver: Literal["traces", "app", "target"]
     all_results: list[CheckResult] = []
@@ -830,11 +855,18 @@ def evaluate_vault_checks(
     errored = sum(1 for r in ordered_results if r.verdict is CheckVerdict.ERROR)
     exit_code = compute_exit_code(ordered_results)
 
-    effective_run_id = (
-        validated_run_id
-        if validated_run_id is not None
-        else f"eval_{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
-    )
+    if target_spec is not None:
+        effective_run_id = (
+            strict_target_run_id
+            if strict_target_run_id is not None
+            else f"eval_{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
+        )
+    else:
+        effective_run_id = (
+            validate_safe_identifier(run_id, "run_id")
+            if run_id is not None
+            else f"eval_{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}"
+        )
     report = EvalReport(
         schema_version="1.0",
         run_id=effective_run_id,
