@@ -49,7 +49,7 @@ Staged Promotion Plan: [docs/promotion-plan-v0.2.0.md](promotion-plan-v0.2.0.md)
      - ADK caption (`No session.state writes`): `x=578.00`, `y=268.33`, `w=142.19`, `h=11.78`, `right=720.19` (`12.00px` left margin, `81.81px` right margin inside the `x=566..802` card; `12.00px` left / `85.97px` right under generic `sans-serif`/`monospace` system font fallbacks).
      - Global minimum inner horizontal margins across all 36 `<text>` nodes: `12.00px` left, `12.80px` right (`12.00px` left, `15.08px` right under generic system fallbacks), with `0` border intersections, `0` dashed-path intersections, and `0` pairwise text overlaps.
 3. **Custom Domain Pack hardening (`examples/custom_pack_quickstart.py`, Astra R2 `N7` closed):**
-   - `_parse_finite_number` catches `(OverflowError, TypeError, ValueError)` so oversized integers (`10**400`, `-10**400`) return `None` and evaluate to `CheckVerdict.FAIL` rather than raising `OverflowError` (`CheckVerdict.ERROR` under `CheckEvaluator`).
+   - `_parse_finite_number` catches `(OverflowError, TypeError, ValueError)` so oversized integers (`10**400`, `-10**400`) return `None`, and `InvoiceTaxOracleRunner.evaluate` reports only invalid field names and type names (never formatting raw candidate values with `!r`/`!s`/`str()`/`repr()`) so 4,301-digit integers (`10**4300`, `-10**4300`) also return `CheckVerdict.FAIL` without hitting CPython's 4,300-digit integer-to-string conversion limit (`CheckVerdict.ERROR` under `CheckEvaluator`).
 4. **Documentation hygiene (`README.md`, `docs/audit-v0.2.0.md`):**
    - Private pre-release banner removed from the top of `README.md` for Gate 0B pre-public readiness.
    - All 19 tracked relative Markdown links resolve to repository files and all 15 CommonMark shell code fences close cleanly.
@@ -113,8 +113,9 @@ Executed completely offline (`UV_OFFLINE=1 PIP_NO_INDEX=1 GEMINI_API_KEY=""`):
 
 | Verification Gate | Result |
 | :--- | :--- |
-| Isolated 2-dep core test group (`uv sync --frozen --no-dev --group test --no-extra adk --no-extra mcp --no-extra text2sql` + `.venv/bin/pytest -rs` + post-test absence check) | `PASS`: `1066 passed, 40 skipped` (`0` collection errors; `google`/`google.adk`, `sqlglot`, `tiergate`, `mcp` absent post-test) |
-| Full dev + all extras `make check` (`ruff check`, `ruff format --check`, strict `pyright`, `check_imports.py`, `check_cleanroom.py`, socket-blocked `pytest`) | `PASS`: `ruff` clean (`77 files already formatted`), strict `pyright` `0/0/0`, `check_imports` `PASS`, `check_cleanroom` `PASS`, `1140 passed, 0 skipped` |
+| Isolated 2-dep core test group (`uv sync --frozen --no-dev --group test --no-extra adk --no-extra mcp --no-extra text2sql` + `.venv/bin/pytest -rs` + post-test absence check) | `PASS`: `1074 passed, 40 skipped` (`0` collection errors; `google`/`google.adk`, `sqlglot`, `tiergate`, `mcp` absent post-test) |
+| Release and quickstart suite (`tests/test_v020_quickstarts_and_release.py`) | `PASS`: `34 passed, 0 skipped` (includes banner absence, `N6` SVG caption, and `N7` `10**400` plus `10**4300` formatting-safe `CheckVerdict.FAIL` coverage) |
+| Full dev + all extras `make check` (`ruff check`, `ruff format --check`, strict `pyright`, `check_imports.py`, `check_cleanroom.py`, socket-blocked `pytest`) | `PASS`: `ruff` clean (`77 files already formatted`), strict `pyright` `0/0/0`, `check_imports` `PASS`, `check_cleanroom` `PASS`, `1148 passed, 0 skipped` |
 | Standalone `.venv/bin/python -I -S scripts/check_imports.py` | `PASS` (core/adapter isolation and zero `google-adk[eval]` verified) |
 | `uv run --no-sync pre-commit run --all-files` | `PASS` (all 5 hooks passed) |
 
