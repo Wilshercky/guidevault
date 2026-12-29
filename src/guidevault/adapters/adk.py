@@ -6,14 +6,11 @@ import asyncio
 import concurrent.futures
 import copy
 import importlib
-import threading
-from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
-from guidevault.errors import EvalRuntimeError, GuidevaultError, TraceNotFoundError
+from guidevault.errors import EvalRuntimeError, GuidevaultError
 from guidevault.models import (
     CaseRunRecord,
     ChecksSpec,
@@ -27,9 +24,15 @@ from guidevault.retriever import (
     GUIDANCE_BLOCK_START,
     retrieve_guidance,
 )
+from guidevault.runtime import (
+    DEFAULT_MAX_EVENTS_PER_INVOCATION,
+    DEFAULT_MAX_INVOCATIONS,
+    BoundedTraceBuffer,
+    sanitize_mapping_keys,
+    sanitize_mapping_value,
+)
 from guidevault.trace import (
     sanitize_trace_text,
-    sanitize_trace_value,
     save_invocation_trace,
 )
 from guidevault.vault import load_verified_active_cards
@@ -52,9 +55,6 @@ except ImportError as exc:
         "guidevault Google ADK integration requires optional extra 'adk' ('google-adk'). "
         f"Install it with: {_ADK_INSTALL_HINT}"
     ) from exc
-
-DEFAULT_MAX_INVOCATIONS = 1000
-DEFAULT_MAX_EVENTS_PER_INVOCATION = 500
 
 
 def _extract_content_text(content: Any) -> str:
@@ -134,39 +134,18 @@ class GuidevaultAdkPlugin(BasePlugin):
         self._extra_denylist: tuple[str, ...] = tuple(
             term.strip() for term in extra_denylist if term.strip()
         )
-        self._lock = threading.Lock()
-        self._invocation_order: OrderedDict[str, None] = OrderedDict()
-        self._traces: dict[str, deque[SanitizedTraceEvent]] = {}
-        self._injected_cards: dict[str, list[InjectedCardRef]] = {}
-        self._missing_card_ids: dict[str, tuple[str, ...]] = {}
-        self._guidance_blocks: dict[str, str] = {}
-        self._agent_names: dict[str, str] = {}
-        self._user_prompts: dict[str, str] = {}
-        self._session_state_empty: dict[str, bool | None] = {}
-        self._session_state_keys: dict[str, tuple[str, ...]] = {}
-
-    def _register_invocation_locked(self, invocation_id: str) -> None:
-        """Track invocation_id in FIFO insertion order and evict oldest if over capacity."""
-        if invocation_id not in self._invocation_order:
-            self._invocation_order[invocation_id] = None
-            while len(self._invocation_order) > self._max_invocations:
-                evicted_id, _ = self._invocation_order.popitem(last=False)
-                self._traces.pop(evicted_id, None)
-                self._injected_cards.pop(evicted_id, None)
-                self._missing_card_ids.pop(evicted_id, None)
-                self._guidance_blocks.pop(evicted_id, None)
-                self._agent_names.pop(evicted_id, None)
-                self._user_prompts.pop(evicted_id, None)
-                self._session_state_empty.pop(evicted_id, None)
-                self._session_state_keys.pop(evicted_id, None)
+        self._buffer = BoundedTraceBuffer(
+            max_invocations=max_invocations,
+            max_events_per_invocation=max_events_per_invocation,
+        )
 
     def sanitize_text(self, text: str) -> str:
         """Redact secrets, tokens, home paths, PII, and configured denylist terms."""
         return sanitize_trace_text(text, extra_denylist=self._extra_denylist)
 
     def sanitize_value(self, value: Any, *, _depth: int = 0) -> Any:
-        """Recursively sanitize nested payloads for trace storage."""
-        return sanitize_trace_value(value, extra_denylist=self._extra_denylist, _depth=_depth)
+        """Recursively sanitize nested payloads (both mapping keys and values)."""
+        return sanitize_mapping_value(value, extra_denylist=self._extra_denylist, _depth=_depth)
 
     async def before_model_callback(
         self,
@@ -199,32 +178,21 @@ class GuidevaultAdkPlugin(BasePlugin):
         if invocation_id:
             sanitized_prompt = self.sanitize_text(query)
             sanitized_block = self.sanitize_text(result.formatted_block)
-            new_refs = [
+            new_refs = tuple(
                 InjectedCardRef(card_id=match.card.id, spec_hash=match.card.spec_hash)
                 for match in result.matches
-            ]
-            matched_ids = {ref.card_id for ref in new_refs}
-            missing_ids = tuple(
-                sorted(card.id for card in verified_active if card.id not in matched_ids)
             )
-            with self._lock:
-                self._register_invocation_locked(invocation_id)
-                self._user_prompts.setdefault(invocation_id, sanitized_prompt)
-                if target:
-                    self._agent_names.setdefault(invocation_id, self.sanitize_text(target))
-                if sanitized_block:
-                    self._guidance_blocks.setdefault(invocation_id, sanitized_block)
-                existing = self._injected_cards.setdefault(invocation_id, [])
-                existing_keys = {(ref.card_id, ref.spec_hash) for ref in existing}
-                for ref in new_refs:
-                    key = (ref.card_id, ref.spec_hash)
-                    if key not in existing_keys:
-                        existing.append(ref)
-                        existing_keys.add(key)
-                all_matched_ids = {ref.card_id for ref in existing}
-                self._missing_card_ids[invocation_id] = tuple(
-                    sorted(cid for cid in missing_ids if cid not in all_matched_ids)
-                )
+            self._buffer.record_prompt_state(
+                invocation_id,
+                user_prompt=sanitized_prompt,
+                agent_name=self.sanitize_text(target) if target else "",
+                injected_cards=new_refs,
+                guidance_block=sanitized_block,
+                verified_active_ids=tuple(card.id for card in verified_active),
+                require_present=False,
+                overwrite_empty_prompt=False,
+                owner_name="GuidevaultAdkPlugin",
+            )
 
         return None
 
@@ -252,7 +220,7 @@ class GuidevaultAdkPlugin(BasePlugin):
                 if fn_call is not None:
                     tool_calls.append(
                         {
-                            "name": str(getattr(fn_call, "name", "")),
+                            "name": self.sanitize_text(str(getattr(fn_call, "name", ""))),
                             "args": self.sanitize_value(getattr(fn_call, "args", None) or {}),
                         }
                     )
@@ -261,7 +229,7 @@ class GuidevaultAdkPlugin(BasePlugin):
                 if fn_resp is not None:
                     tool_responses.append(
                         {
-                            "name": str(getattr(fn_resp, "name", "")),
+                            "name": self.sanitize_text(str(getattr(fn_resp, "name", ""))),
                             "response": self.sanitize_value(
                                 getattr(fn_resp, "response", None) or {}
                             ),
@@ -293,73 +261,55 @@ class GuidevaultAdkPlugin(BasePlugin):
             typed_state = cast(Mapping[Any, Any], raw_state)
             if len(typed_state) > 0:
                 observed_state_empty = False
-                observed_keys = tuple(sorted(self.sanitize_text(str(k)) for k in typed_state))
+                observed_keys = sanitize_mapping_keys(
+                    typed_state.keys(),
+                    extra_denylist=self._extra_denylist,
+                )
             else:
                 observed_state_empty = True
 
-        with self._lock:
-            self._register_invocation_locked(invocation_id)
-            bucket = self._traces.get(invocation_id)
-            if bucket is None:
-                bucket = deque[SanitizedTraceEvent](maxlen=self._max_events_per_invocation)
-                self._traces[invocation_id] = bucket
-            bucket.append(trace_event)
-            if observed_state_empty is not None:
-                prev_empty = self._session_state_empty.get(invocation_id)
-                if prev_empty is None:
-                    self._session_state_empty[invocation_id] = observed_state_empty
-                else:
-                    self._session_state_empty[invocation_id] = prev_empty and observed_state_empty
-            if observed_keys:
-                prev_keys = set(self._session_state_keys.get(invocation_id, ()))
-                prev_keys.update(observed_keys)
-                self._session_state_keys[invocation_id] = tuple(sorted(prev_keys))
+        self._buffer.append_event(
+            invocation_id,
+            trace_event,
+            observed_state_empty=observed_state_empty,
+            observed_keys=observed_keys,
+            require_present=False,
+            owner_name="GuidevaultAdkPlugin",
+        )
 
         return None
 
     async def close(self) -> None:
         """Release all buffered trace state on runner/plugin shutdown."""
-        with self._lock:
-            self._invocation_order.clear()
-            self._traces.clear()
-            self._injected_cards.clear()
-            self._missing_card_ids.clear()
-            self._guidance_blocks.clear()
-            self._agent_names.clear()
-            self._user_prompts.clear()
-            self._session_state_empty.clear()
-            self._session_state_keys.clear()
+        self._buffer.clear()
 
     def list_invocation_ids(self) -> tuple[str, ...]:
         """Return retained invocation IDs in FIFO insertion order."""
-        with self._lock:
-            return tuple(self._invocation_order.keys())
+        return self._buffer.list_invocation_ids()
 
     def get_trace_events(self, invocation_id: str) -> tuple[SanitizedTraceEvent, ...]:
         """Return defensive copies of buffered sanitized trace events for invocation_id."""
-        with self._lock:
-            events = list(self._traces.get(invocation_id, ()))
-        return tuple(ev.model_copy(deep=True) for ev in events)
+        return self._buffer.get_trace_events(
+            invocation_id,
+            require_present=False,
+            owner_name="GuidevaultAdkPlugin",
+        )
 
     def get_injected_cards(self, invocation_id: str) -> tuple[InjectedCardRef, ...]:
         """Return Guidance Card references injected during a specific invocation_id."""
-        with self._lock:
-            refs = list(self._injected_cards.get(invocation_id, ()))
-        return tuple(ref.model_copy(deep=True) for ref in refs)
+        return self._buffer.get_injected_cards(
+            invocation_id,
+            require_present=False,
+            owner_name="GuidevaultAdkPlugin",
+        )
 
     def pop_trace(self, invocation_id: str) -> tuple[SanitizedTraceEvent, ...]:
         """Remove and return defensive copies of buffered trace records for invocation_id."""
-        with self._lock:
-            self._invocation_order.pop(invocation_id, None)
-            events = list(self._traces.pop(invocation_id, ()))
-            self._injected_cards.pop(invocation_id, None)
-            self._missing_card_ids.pop(invocation_id, None)
-            self._guidance_blocks.pop(invocation_id, None)
-            self._agent_names.pop(invocation_id, None)
-            self._user_prompts.pop(invocation_id, None)
-            self._session_state_empty.pop(invocation_id, None)
-            self._session_state_keys.pop(invocation_id, None)
-        return tuple(ev.model_copy(deep=True) for ev in events)
+        return self._buffer.pop_trace(
+            invocation_id,
+            require_present=False,
+            owner_name="GuidevaultAdkPlugin",
+        )
 
     def get_case_run_record(
         self,
@@ -368,33 +318,11 @@ class GuidevaultAdkPlugin(BasePlugin):
         eval_id: str = "",
     ) -> CaseRunRecord:
         """Build a normalized CaseRunRecord with defensive copies of buffered trace data."""
-        with self._lock:
-            events = tuple(ev.model_copy(deep=True) for ev in self._traces.get(invocation_id, ()))
-            injected = tuple(
-                ref.model_copy(deep=True) for ref in self._injected_cards.get(invocation_id, ())
-            )
-            prompt = self._user_prompts.get(invocation_id, "")
-            state_empty = self._session_state_empty.get(invocation_id)
-            state_keys = self._session_state_keys.get(invocation_id, ())
-
-        tool_calls = tuple(copy.deepcopy(call) for ev in events for call in ev.tool_calls)
-        tool_responses = tuple(copy.deepcopy(resp) for ev in events for resp in ev.tool_responses)
-        final_texts = [
-            "\n".join(ev.text_parts) for ev in events if ev.is_final_response and ev.text_parts
-        ]
-        final_response = final_texts[-1] if final_texts else None
-
-        return CaseRunRecord(
-            eval_id=eval_id or invocation_id,
-            invocation_id=invocation_id,
-            user_prompt=prompt,
-            injected_cards=injected,
-            tool_calls=tool_calls,
-            tool_responses=tool_responses,
-            final_response=final_response,
-            session_state_empty=state_empty,
-            session_state_keys=state_keys,
-            session_state_mutated=state_empty is False,
+        return self._buffer.build_case_run_record(
+            invocation_id,
+            eval_id=eval_id or None,
+            require_present=False,
+            owner_name="GuidevaultAdkPlugin",
         )
 
     def build_invocation_trace(
@@ -406,22 +334,6 @@ class GuidevaultAdkPlugin(BasePlugin):
         defect_summary: str = "",
     ) -> InvocationTrace:
         """Build a sanitized InvocationTrace from buffered runtime state for invocation_id."""
-        with self._lock:
-            if invocation_id not in self._invocation_order:
-                raise TraceNotFoundError(
-                    f"Invocation {invocation_id!r} has not been observed by GuidevaultAdkPlugin."
-                )
-            events = tuple(ev.model_copy(deep=True) for ev in self._traces.get(invocation_id, ()))
-            injected = tuple(
-                ref.model_copy(deep=True) for ref in self._injected_cards.get(invocation_id, ())
-            )
-            missing = self._missing_card_ids.get(invocation_id, ())
-            guidance_block = self._guidance_blocks.get(invocation_id, "")
-            agent_name = self._agent_names.get(invocation_id, "")
-            prompt = self._user_prompts.get(invocation_id, "")
-            state_empty = self._session_state_empty.get(invocation_id)
-            state_keys = self._session_state_keys.get(invocation_id, ())
-
         normalized_audits: list[dict[str, Any]] = []
         for item in audit_events:
             if hasattr(item, "model_dump"):
@@ -432,26 +344,12 @@ class GuidevaultAdkPlugin(BasePlugin):
                 dumped = {"detail": str(item)}
             normalized_audits.append(cast(dict[str, Any], self.sanitize_value(dumped)))
 
-        final_texts = [
-            "\n".join(ev.text_parts) for ev in events if ev.is_final_response and ev.text_parts
-        ]
-        final_response = final_texts[-1] if final_texts else None
-
-        return InvocationTrace(
-            invocation_id=invocation_id,
-            user_prompt=prompt,
-            agent_name=agent_name,
+        return self._buffer.build_invocation_trace(
+            invocation_id,
             domain=domain,
-            matched_cards=injected,
-            missing_card_ids=missing,
-            guidance_block=guidance_block,
-            events=events,
-            audit_events=tuple(normalized_audits),
-            session_state_empty=state_empty,
-            session_state_keys=state_keys,
+            extra_audit_events=normalized_audits,
             defect_summary=self.sanitize_text(defect_summary),
-            final_response=final_response,
-            recorded_at_utc=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            owner_name="GuidevaultAdkPlugin",
         )
 
     def save_trace(
@@ -567,8 +465,10 @@ async def _run_adk_app_cases_async(
                             if fn_call is not None:
                                 tool_calls.append(
                                     {
-                                        "name": str(getattr(fn_call, "name", "")),
-                                        "args": sanitize_trace_value(
+                                        "name": sanitize_trace_text(
+                                            str(getattr(fn_call, "name", ""))
+                                        ),
+                                        "args": sanitize_mapping_value(
                                             getattr(fn_call, "args", None) or {}
                                         ),
                                     }
@@ -577,8 +477,10 @@ async def _run_adk_app_cases_async(
                             if fn_resp is not None:
                                 tool_responses.append(
                                     {
-                                        "name": str(getattr(fn_resp, "name", "")),
-                                        "response": sanitize_trace_value(
+                                        "name": sanitize_trace_text(
+                                            str(getattr(fn_resp, "name", ""))
+                                        ),
+                                        "response": sanitize_mapping_value(
                                             getattr(fn_resp, "response", None) or {}
                                         ),
                                     }
@@ -607,7 +509,7 @@ async def _run_adk_app_cases_async(
                 if isinstance(raw_state, Mapping):
                     typed_state = cast(Mapping[Any, Any], raw_state)
                     observed_state_empty = len(typed_state) == 0
-                    observed_keys = tuple(sorted(sanitize_trace_text(str(k)) for k in typed_state))
+                    observed_keys = sanitize_mapping_keys(typed_state.keys())
 
             injected_cards: tuple[InjectedCardRef, ...] = ()
             if gv_plugin is not None:
@@ -632,7 +534,7 @@ async def _run_adk_app_cases_async(
                         continue
                     item_inv = dumped.get("invocation_id")
                     if item_inv in (None, "", last_inv_id):
-                        audit_events.append(cast(dict[str, Any], sanitize_trace_value(dumped)))
+                        audit_events.append(cast(dict[str, Any], sanitize_mapping_value(dumped)))
 
             final_response = final_texts[-1] if final_texts else None
             records[case.eval_id] = CaseRunRecord(

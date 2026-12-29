@@ -207,6 +207,13 @@ def _eval_str_candidates(expr: ast.expr | None, state: _ScopeState) -> set[str]:
         return {expr.value}
     if isinstance(expr, ast.Name):
         return set(state.str_consts.get(expr.id, ()))
+    if isinstance(expr, ast.IfExp):
+        candidates = _eval_str_candidates(expr.body, state) | _eval_str_candidates(
+            expr.orelse, state
+        )
+        if len(candidates) > _MAX_COMBINATIONS:
+            return set(sorted(candidates)[:_MAX_COMBINATIONS])
+        return candidates
     if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
         left = _eval_str_candidates(expr.left, state)
         right = _eval_str_candidates(expr.right, state)
@@ -235,6 +242,8 @@ def _eval_fromlist_items(expr: ast.expr | None, state: _ScopeState) -> set[str]:
         return set()
     if isinstance(expr, ast.Name):
         return set(state.str_seq_consts.get(expr.id, ()))
+    if isinstance(expr, ast.IfExp):
+        return _eval_fromlist_items(expr.body, state) | _eval_fromlist_items(expr.orelse, state)
     if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
         items: set[str] = set()
         for elt in expr.elts:
@@ -254,6 +263,8 @@ def _eval_int_candidates(expr: ast.expr | None, state: _ScopeState) -> set[int]:
         return {expr.value}
     if isinstance(expr, ast.Name):
         return set(state.int_consts.get(expr.id, ()))
+    if isinstance(expr, ast.IfExp):
+        return _eval_int_candidates(expr.body, state) | _eval_int_candidates(expr.orelse, state)
     return set()
 
 

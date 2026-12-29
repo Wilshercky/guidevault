@@ -18,7 +18,7 @@ from guidevault.evaluator import evaluate_vault_checks, parse_pack_options
 from guidevault.lint import lint_vault
 from guidevault.models import ApprovalAction, EvalExitCode, GuidanceCard, GuidancePriority
 from guidevault.promote import promote_review_note
-from guidevault.trace import review_invocation_trace
+from guidevault.trace import review_invocation_trace, sanitize_trace_text
 from guidevault.vault import (
     append_approval,
     ensure_within_vault,
@@ -267,12 +267,13 @@ def _cmd_eval(args: argparse.Namespace) -> int:
             card_ids=card_ids,
             traces_path=args.traces,
             app_spec=args.app,
+            target_spec=args.target,
             pack_options=pack_options,
             output_path=args.output,
             run_id=args.run_id,
         )
     except (GuidevaultError, OSError, ValueError) as exc:
-        print(f"guidevault eval failed: {exc}", file=sys.stderr)
+        print(f"guidevault eval failed: {sanitize_trace_text(str(exc))}", file=sys.stderr)
         return int(EvalExitCode.ERROR)
 
     for res in report.results:
@@ -548,7 +549,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     eval_parser = subparsers.add_parser(
         "eval",
-        help="Evaluate compiled evalsets/ via --traces JSONL replay or --app core ADK Runner.",
+        help="Evaluate compiled evalsets/ via --traces, --app, or --target.",
     )
     eval_parser.add_argument(
         "--vault",
@@ -576,6 +577,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--app",
         default=None,
         help="ADK App target '<pkg.mod:app>' evaluated via core ADK Runner.",
+    )
+    eval_parser.add_argument(
+        "--target",
+        default=None,
+        help="Python callable target '<pkg.mod:fn>' evaluated with a core GuidanceRuntime.",
     )
     eval_parser.add_argument(
         "--pack-option",
