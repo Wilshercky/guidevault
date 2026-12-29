@@ -86,7 +86,7 @@ def _none_spec_blocker_snippet(blocked_prefixes: tuple[str, ...]) -> str:
 def test_pyproject_declares_2_dep_core_atomic_extras_and_dev_only_tiergate() -> None:
     data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     project = data["project"]
-    assert project["version"] == "0.1.1"
+    assert project["version"] == "0.2.0"
     assert project["dependencies"] == ["pydantic>=2.12,<3", "pyyaml>=6.0.2,<7"]
 
     extras = project["optional-dependencies"]
@@ -124,7 +124,7 @@ def test_safe_python312_absence_check_handles_missing_google_parent() -> None:
         + "assert importlib.util.find_spec('mcp') is None\n"
         + "import guidevault\n"
         + "import guidevault.adapters\n"
-        + "assert guidevault.__version__ == '0.1.1'\n"
+        + "assert guidevault.__version__ == '0.2.0'\n"
     )
     proc = _run_python(code)
     assert proc.returncode == 0, proc.stderr
@@ -513,26 +513,26 @@ def _make_synthetic_dists(work_dir: Path, metadata_text: str) -> None:
     dist_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(REPO_ROOT / "pyproject.toml", work_dir / "pyproject.toml")
 
-    whl_path = dist_dir / "guidevault-0.1.1-py3-none-any.whl"
+    whl_path = dist_dir / "guidevault-0.2.0-py3-none-any.whl"
     with zipfile.ZipFile(whl_path, "w") as zf:
-        zf.writestr("guidevault/__init__.py", '__version__ = "0.1.1"\n')
+        zf.writestr("guidevault/__init__.py", '__version__ = "0.2.0"\n')
         zf.writestr("guidevault/py.typed", "")
-        zf.writestr("guidevault-0.1.1.dist-info/METADATA", metadata_text)
-        zf.writestr("guidevault-0.1.1.dist-info/licenses/LICENSE", "Apache-2.0\n")
+        zf.writestr("guidevault-0.2.0.dist-info/METADATA", metadata_text)
+        zf.writestr("guidevault-0.2.0.dist-info/licenses/LICENSE", "Apache-2.0\n")
         zf.writestr(
-            "guidevault-0.1.1.dist-info/entry_points.txt",
+            "guidevault-0.2.0.dist-info/entry_points.txt",
             "[console_scripts]\n"
             "guidevault = guidevault.cli:main\n\n"
             "[guidevault.domain_packs]\n"
             "text2sql = guidevault.packs.text2sql:get_domain_pack\n",
         )
 
-    sdist_path = dist_dir / "guidevault-0.1.1.tar.gz"
+    sdist_path = dist_dir / "guidevault-0.2.0.tar.gz"
     with tarfile.open(sdist_path, "w:gz") as tf:
         for member_name in ("PKG-INFO", "LICENSE", "README.md", "pyproject.toml"):
             src_file = work_dir / f"_tmp_{member_name}"
             src_file.write_text("ok\n", encoding="utf-8")
-            tf.add(src_file, arcname=f"guidevault-0.1.1/{member_name}")
+            tf.add(src_file, arcname=f"guidevault-0.2.0/{member_name}")
             src_file.unlink()
 
 
@@ -543,7 +543,7 @@ def test_n2_publish_metadata_gate_rejects_extra_marker_and_unbounded_requirement
     valid_meta = (
         "Metadata-Version: 2.4\n"
         "Name: guidevault\n"
-        "Version: 0.1.1\n"
+        "Version: 0.2.0\n"
         "Requires-Dist: pydantic<3,>=2.12\n"
         "Requires-Dist: pyyaml<7,>=6.0.2\n"
         "Provides-Extra: adk\n"
