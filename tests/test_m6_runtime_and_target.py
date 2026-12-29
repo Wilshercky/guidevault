@@ -1869,3 +1869,187 @@ def test_r2_n3_legacy_traces_driver_preserves_v011_run_id_and_repeated_card_beha
     assert rep_dup.exit_code is EvalExitCode.PASS
     assert rep_dup.passed == 12
     assert len(rep_dup.card_ids) == 2
+
+
+# ---------------------------------------------------------------------------
+# 7. PR #19 Round-3 Astra Closure Regressions (B8, R3-N1, R3-N2)
+# ---------------------------------------------------------------------------
+
+
+def _setup_list_param_vault(tmp_path: Path) -> tuple[Path, DomainPackRegistry]:
+    vault, _, reg = _setup_promoted_target_vault(tmp_path, with_oracle=False)
+    template = (vault / "inbox" / "processed" / "rev_m6.md").read_text(encoding="utf-8")
+    note = vault / "inbox" / "regions_list.md"
+    note.write_text(
+        template.replace("card_m6_rev", "list_card")
+        .replace("inv_m6_seed", "inv_list")
+        .replace("sweep_profile: regions", "sweep_profile: list_profile"),
+        encoding="utf-8",
+    )
+    (vault / "world" / "sweeps" / "list_profile.yaml").write_text(
+        "name: list_profile\n"
+        "slices:\n"
+        "  - slice_id: single\n"
+        "    params:\n"
+        "      region: EMEA\n"
+        "      labels: [north]\n"
+        "  - slice_id: pair\n"
+        "    params:\n"
+        "      region: APAC\n"
+        "      labels: [north, south]\n",
+        encoding="utf-8",
+    )
+    promote_review_note(vault, note, approved_by="alice", registry=reg)
+    return vault, reg
+
+
+def test_r3_b8_unordered_set_and_frozenset_rejected_against_list_across_hash_seeds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    vault, reg = _setup_list_param_vault(tmp_path)
+
+    # 1. In-process check: 1-element set, 2-element set, 2-element frozenset each fail single slice
+    # while the other valid slice continues executing and passes all 3 checks.
+    active_case: dict[str, Any] = {}
+
+    def _target(case: CompiledEvalCaseSpec, rt: GuidanceRuntime) -> CaseRunRecord:
+        with rt.record(eval_id=case.eval_id) as rec:
+            rec.inject_system_prompt("", case.user_prompt)
+            rec.record_session_state({})
+            rec.record_final_response("net revenue")
+        if case.slice_id == active_case["bad_slice"]:
+            return rec.to_case_record(
+                params={**case.params, "labels": active_case["bad_value"]},
+            )
+        return rec.to_case_record(params=dict(case.params))
+
+    _register_ephemeral_module(monkeypatch, "_r3_b8_mod", {"run_case": _target})
+
+    for bad_slice, bad_value in (
+        ("single", {"north"}),
+        ("pair", {"north", "south"}),
+        ("pair", frozenset(["north", "south"])),
+    ):
+        active_case["bad_slice"] = bad_slice
+        active_case["bad_value"] = bad_value
+        report = evaluate_vault_checks(
+            vault,
+            card_ids=["list_card"],
+            target_spec="_r3_b8_mod:run_case",
+            registry=reg,
+        )
+        assert report.exit_code is EvalExitCode.ERROR, (bad_slice, bad_value, report)
+        assert report.passed == 3, (bad_slice, bad_value, report)
+        assert report.errored == 1, (bad_slice, bad_value, report)
+        err_rows = [r for r in report.results if r.verdict is CheckVerdict.ERROR]
+        assert len(err_rows) == 1
+        assert err_rows[0].check_id == "target_execution"
+        assert err_rows[0].eval_id == f"list_card__{bad_slice}"
+
+    # 2. Subprocess check under BOTH PYTHONHASHSEED=1 and PYTHONHASHSEED=3
+    probe_code = (
+        "import sys, types\n"
+        "from pathlib import Path\n"
+        "from guidevault.evaluator import evaluate_vault_checks\n"
+        "from guidevault.models import EvalExitCode\n"
+        f"vault = Path({str(vault)!r})\n"
+        "state = {}\n"
+        "def run_case(case, rt):\n"
+        "    with rt.record(eval_id=case.eval_id) as rec:\n"
+        "        rec.inject_system_prompt('', case.user_prompt)\n"
+        "        rec.record_session_state({})\n"
+        "        rec.record_final_response('net revenue')\n"
+        "    if case.slice_id == state['bad_slice']:\n"
+        "        return rec.to_case_record(params={**case.params, 'labels': state['bad_val']})\n"
+        "    return rec.to_case_record(params=dict(case.params))\n"
+        "mod = types.ModuleType('_b8_sub_target')\n"
+        "mod.run_case = run_case\n"
+        "sys.modules['_b8_sub_target'] = mod\n"
+        "for bad_slice, bad_val in (\n"
+        "    ('single', {'north'}),\n"
+        "    ('pair', {'north', 'south'}),\n"
+        "    ('pair', frozenset(['north', 'south'])),\n"
+        "):\n"
+        "    state['bad_slice'] = bad_slice\n"
+        "    state['bad_val'] = bad_val\n"
+        "    rep = evaluate_vault_checks(\n"
+        "        vault, card_ids=['list_card'], target_spec='_b8_sub_target:run_case'\n"
+        "    )\n"
+        "    assert rep.exit_code is EvalExitCode.ERROR, (bad_slice, bad_val, rep)\n"
+        "    assert rep.passed == 3 and rep.errored == 1, (bad_slice, bad_val, rep)\n"
+    )
+    for seed in ("1", "3"):
+        env = {**os.environ, "PYTHONHASHSEED": seed, "GEMINI_API_KEY": ""}
+        proc = subprocess.run(  # noqa: S603
+            [sys.executable, "-c", probe_code],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, f"PYTHONHASHSEED={seed} failed: {proc.stderr}"
+
+
+def test_r3_n1_reserved_looking_copied_attrs_rejected_consistently_with_mappings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault, _, reg = _setup_promoted_target_vault(tmp_path, with_oracle=False)
+    active: dict[str, Any] = {}
+
+    def _target(case: CompiledEvalCaseSpec, rt: GuidanceRuntime) -> Any:
+        with rt.record(eval_id=case.eval_id) as rec:
+            rec.inject_system_prompt("", case.user_prompt)
+            rec.record_session_state({})
+            rec.record_final_response("net revenue")
+        record = rec.to_case_record()
+        if case.slice_id != "emea":
+            return record
+        attr_name: str = active["attr"]
+        if active["as_mapping"]:
+            payload = dict(record.model_dump())
+            payload[attr_name] = 42
+            return payload
+        return record.model_copy(update={attr_name: 42})
+
+    _register_ephemeral_module(monkeypatch, "_r3_n1_mod", {"run_case": _target})
+
+    for attr_name in ("__private_note", "__pydantic_note"):
+        for as_mapping in (False, True):
+            active["attr"] = attr_name
+            active["as_mapping"] = as_mapping
+            report = evaluate_vault_checks(
+                vault,
+                card_ids=["card_m6_rev"],
+                target_spec="_r3_n1_mod:run_case",
+                registry=reg,
+            )
+            assert report.exit_code is EvalExitCode.ERROR, (attr_name, as_mapping, report)
+            assert report.passed == 3, (attr_name, as_mapping, report)
+            assert report.errored == 1, (attr_name, as_mapping, report)
+            err_rows = [r for r in report.results if r.verdict is CheckVerdict.ERROR]
+            assert len(err_rows) == 1
+            assert "extra_forbidden" in err_rows[0].message
+
+
+def test_r3_n2_non_callable_type_name_respects_runtime_extra_denylist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault, _, _ = _setup_promoted_target_vault(tmp_path, with_oracle=False)
+
+    class Orchid_Marker:
+        pass
+
+    _register_ephemeral_module(monkeypatch, "_r3_n2_mod", {"obj": Orchid_Marker()})
+    rt = GuidanceRuntime(vault, extra_denylist=("orchid_marker",))
+
+    with pytest.raises(EvalRuntimeError) as exc_info:
+        run_target_eval(vault, "_r3_n2_mod:obj", [], runtime=rt)
+
+    msg = str(exc_info.value)
+    assert "orchid_marker" not in msg.casefold()
+    assert "[REDACTED]" in msg

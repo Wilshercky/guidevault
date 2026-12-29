@@ -217,14 +217,23 @@ def _safe_exception_message(
     return sanitize_trace_text(raw_msg, extra_denylist=extra_denylist)
 
 
+_PYDANTIC_INTERNAL_ATTRS: frozenset[str] = frozenset(
+    {
+        "__pydantic_extra__",
+        "__pydantic_fields_set__",
+        "__pydantic_private__",
+    }
+)
+
+
 def _detach_value(val: Any) -> Any:
-    """Recursively detach Pydantic models and containers into fresh plain Python structures."""
+    """Recursively detach Pydantic models and containers while preserving container types."""
     if isinstance(val, BaseModel):
         detached: dict[str, Any] = {}
         for field_name in type(val).model_fields:
             detached[field_name] = _detach_value(getattr(val, field_name))
         for raw_key, raw_val in vars(val).items():
-            if raw_key.startswith(("__pydantic", "__private")):
+            if raw_key in _PYDANTIC_INTERNAL_ATTRS:
                 continue
             if raw_key not in detached:
                 detached[raw_key] = _detach_value(raw_val)
@@ -235,10 +244,22 @@ def _detach_value(val: Any) -> Any:
         return detached
     if isinstance(val, Mapping):
         return {copy.deepcopy(k): _detach_value(v) for k, v in cast(Mapping[Any, Any], val).items()}
-    if isinstance(val, (list, tuple)):
-        return [_detach_value(item) for item in cast(Sequence[Any], val)]
-    if isinstance(val, (set, frozenset)):
-        return [_detach_value(item) for item in cast(set[Any] | frozenset[Any], val)]
+    if isinstance(val, tuple):
+        return tuple(_detach_value(item) for item in cast(tuple[Any, ...], val))
+    if isinstance(val, list):
+        return [_detach_value(item) for item in cast(list[Any], val)]
+    if isinstance(val, set):
+        typed_set = cast(set[Any], val)
+        try:
+            return {_detach_value(item) for item in typed_set}
+        except TypeError:
+            return copy.deepcopy(typed_set)
+    if isinstance(val, frozenset):
+        typed_fset = cast(frozenset[Any], val)
+        try:
+            return frozenset(_detach_value(item) for item in typed_fset)
+        except TypeError:
+            return copy.deepcopy(typed_fset)
     return copy.deepcopy(val)
 
 
@@ -290,9 +311,10 @@ def _load_target_callable(
         ) from None
 
     if not callable(obj):
+        safe_type_name = sanitize_trace_text(type(obj).__name__, extra_denylist=extra_denylist)
         raise EvalRuntimeError(
             f"--target {redacted_spec!r} resolved to non-callable object of type "
-            f"{type(obj).__name__!r}."
+            f"{safe_type_name!r}."
         )
     return cast(Callable[..., Any], obj)
 
