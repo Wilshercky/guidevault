@@ -2301,3 +2301,378 @@ def test_r4_b9_unhashable_detached_set_in_non_schema_fields_fails_closed_per_sli
         assert "fixture_only_unhash_secret" not in stderr_text
         assert "fixture_only_unhash_secret" not in report_raw
         assert "non-hashable detached elements" in stderr_text
+
+
+def test_r5_b10_legacy_getitem_sequences_revalidated_without_leaks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from guidevault.models import InjectedCardRef
+
+    vault, _, _ = _setup_promoted_target_vault(tmp_path, with_oracle=False)
+
+    class _LegacyLenSeq:
+        def __init__(self, items: list[Any]) -> None:
+            self._items = tuple(items)
+
+        def __len__(self) -> int:
+            return len(self._items)
+
+        def __getitem__(self, idx: int) -> Any:
+            return self._items[idx]
+
+    class _LegacyGetitemOnlySeq:
+        def __init__(self, items: list[Any]) -> None:
+            self._items = tuple(items)
+
+        def __getitem__(self, idx: int) -> Any:
+            return self._items[idx]
+
+    class _SubRef(InjectedCardRef):
+        sneaky: str = "fixture_only_sub_secret"
+
+    state: dict[str, Any] = {}
+    seen_slices: list[str] = []
+
+    def _wrap_container(container_kind: str, ref: InjectedCardRef) -> Any:
+        ref_any: Any = ref
+        if container_kind == "tuple":
+            return (ref_any,)
+        if container_kind == "set":
+            return {ref_any}
+        if container_kind == "frozenset":
+            return frozenset([ref_any])
+        if container_kind == "legacy_len":
+            return _LegacyLenSeq([ref_any])
+        if container_kind == "legacy_getitem_only":
+            return _LegacyGetitemOnlySeq([ref_any])
+        raise AssertionError(f"Unknown container kind: {container_kind}")
+
+    def _target(case: CompiledEvalCaseSpec, rt: GuidanceRuntime) -> Any:
+        seen_slices.append(case.slice_id)
+        with rt.record(eval_id=case.eval_id) as rec:
+            rec.inject_system_prompt("", case.user_prompt)
+            rec.record_session_state({})
+            rec.record_final_response("net revenue")
+        record = rec.to_case_record()
+        if case.slice_id != "emea":
+            return record
+
+        base_ref = record.injected_cards[0]
+        variant: str = state["variant"]
+        if variant == "valid":
+            ref = base_ref
+        elif variant == "ordinary_extra":
+            ref = base_ref.model_copy(update={"ordinary_extra": "fixture_only_extra_42"})
+        elif variant == "spec_hash_none":
+            ref = base_ref.model_copy(update={"spec_hash": None})
+        elif variant == "private_note":
+            ref = base_ref.model_copy(update={"__private_note": "fixture_only_priv"})
+        elif variant == "pydantic_note":
+            ref = base_ref.model_copy(update={"__pydantic_note": "fixture_only_pyd"})
+        elif variant == "subclass":
+            ref = _SubRef(card_id=base_ref.card_id, spec_hash=base_ref.spec_hash)
+        else:
+            raise AssertionError(f"Unknown variant: {variant}")
+
+        wrapped = _wrap_container(state["container"], ref)
+        if state["return_form"] == "mapping":
+            payload = dict(record.model_dump())
+            payload["injected_cards"] = wrapped
+            return payload
+        return record.model_copy(update={"injected_cards": wrapped})
+
+    _register_ephemeral_module(monkeypatch, "_r5_b10_mod", {"run_case": _target})
+
+    # Full 2 x 5 x 5 matrix covering tuple/set/frozenset + both legacy __getitem__ sequences
+    idx = 0
+    for return_form in ("mapping", "instance"):
+        for container in ("tuple", "set", "frozenset", "legacy_len", "legacy_getitem_only"):
+            for variant in (
+                "valid",
+                "ordinary_extra",
+                "spec_hash_none",
+                "private_note",
+                "pydantic_note",
+            ):
+                idx += 1
+                seen_slices.clear()
+                state["return_form"] = return_form
+                state["container"] = container
+                state["variant"] = variant
+                run_id = f"r5_b10_m_{idx}"
+                rc = cli_main(
+                    [
+                        "eval",
+                        "--vault",
+                        str(vault),
+                        "--target",
+                        "_r5_b10_mod:run_case",
+                        "--run-id",
+                        run_id,
+                    ]
+                )
+                stderr_text = capsys.readouterr().err
+                report_raw = (vault / "state" / "reports" / f"{run_id}.json").read_text(
+                    encoding="utf-8"
+                )
+                report_data = json.loads(report_raw)
+                assert seen_slices == ["emea", "apac"], (return_form, container, variant)
+                if variant == "valid":
+                    assert rc == int(EvalExitCode.PASS), (return_form, container, report_data)
+                    assert report_data["passed"] == 6
+                    assert report_data["failed"] == 0
+                    assert report_data["errored"] == 0
+                else:
+                    assert rc == int(EvalExitCode.ERROR), (
+                        return_form,
+                        container,
+                        variant,
+                        report_data,
+                    )
+                    assert report_data["passed"] == 3
+                    assert report_data["failed"] == 0
+                    assert report_data["errored"] == 1
+                    err_rows = [r for r in report_data["results"] if r["verdict"] == "ERROR"]
+                    assert len(err_rows) == 1
+                    assert err_rows[0]["check_id"] == "target_execution"
+                    assert err_rows[0]["eval_id"] == "card_m6_rev__emea"
+                assert "fixture_only_" not in stderr_text
+                assert "fixture_only_" not in report_raw
+
+    # Subclass bypass inside both legacy __getitem__ sequences across mapping and instance
+    for return_form in ("mapping", "instance"):
+        for container in ("legacy_len", "legacy_getitem_only"):
+            seen_slices.clear()
+            state["return_form"] = return_form
+            state["container"] = container
+            state["variant"] = "subclass"
+            run_id = f"r5_b10_sub_{return_form}_{container}"
+            rc = cli_main(
+                [
+                    "eval",
+                    "--vault",
+                    str(vault),
+                    "--target",
+                    "_r5_b10_mod:run_case",
+                    "--run-id",
+                    run_id,
+                ]
+            )
+            stderr_text = capsys.readouterr().err
+            report_raw = (vault / "state" / "reports" / f"{run_id}.json").read_text(
+                encoding="utf-8"
+            )
+            report_data = json.loads(report_raw)
+            assert seen_slices == ["emea", "apac"]
+            assert rc == int(EvalExitCode.ERROR)
+            assert report_data["passed"] == 3
+            assert report_data["failed"] == 0
+            assert report_data["errored"] == 1
+            err_rows = [r for r in report_data["results"] if r["verdict"] == "ERROR"]
+            assert len(err_rows) == 1
+            assert err_rows[0]["check_id"] == "target_execution"
+            assert "fixture_only_" not in stderr_text
+            assert "fixture_only_" not in report_raw
+
+
+def test_r5_b10_legacy_getitem_other_sequences_and_hostile_iteration(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from pydantic import BaseModel
+
+    vault, _, _ = _setup_promoted_target_vault(tmp_path, with_oracle=False)
+
+    class _LegacySeq:
+        def __init__(self, items: list[Any]) -> None:
+            self._items = tuple(items)
+
+        def __getitem__(self, idx: int) -> Any:
+            return self._items[idx]
+
+    hostile_runtime_token = "sk" + "-" + "hostile1234567890abcdef1234"
+    hostile_key_token = "sk" + "-" + "hostileabcdef12345678901234"
+
+    class _HostileRuntimeSeq:
+        def __getitem__(self, idx: int) -> Any:
+            raise RuntimeError(f"boom {hostile_runtime_token} fixture_only_hostile")
+
+    class _HostileKeySeq:
+        def __getitem__(self, idx: int) -> Any:
+            raise KeyError(f"bad-key {hostile_key_token} fixture_only_key")
+
+    class _MiniTool(BaseModel):
+        name: str
+        ok: bool = True
+
+    class _MiniAudit(BaseModel):
+        invocation_id: str
+        kind: str = "tool"
+
+    mode_state: dict[str, str] = {}
+    seen_slices: list[str] = []
+
+    def _target(case: CompiledEvalCaseSpec, rt: GuidanceRuntime) -> Any:
+        seen_slices.append(case.slice_id)
+        with rt.record(eval_id=case.eval_id) as rec:
+            rec.inject_system_prompt("", case.user_prompt)
+            rec.record_session_state({})
+            rec.record_final_response("net revenue")
+        record = rec.to_case_record()
+        if case.slice_id != "emea":
+            return record
+        valid_ref: Any = record.injected_cards[0].model_copy(
+            update={"ordinary_extra": "fixture_only_unordered_secret"}
+        )
+        mode = mode_state["mode"]
+        if mode == "tool_calls_legacy_model":
+            return record.model_copy(update={"tool_calls": _LegacySeq([_MiniTool(name="calc")])})
+        if mode == "audit_events_legacy_bad_inv":
+            return record.model_copy(
+                update={"audit_events": _LegacySeq([_MiniAudit(invocation_id="other_inv")])}
+            )
+        if mode == "tool_calls_set_model":
+            return record.model_copy(update={"tool_calls": {valid_ref}})
+        if mode == "audit_events_frozenset_model":
+            return record.model_copy(update={"audit_events": frozenset([valid_ref])})
+        if mode == "hostile_runtime":
+            return record.model_copy(update={"injected_cards": _HostileRuntimeSeq()})
+        return record.model_copy(update={"tool_calls": _HostileKeySeq()})
+
+    _register_ephemeral_module(monkeypatch, "_r5_b10_other_mod", {"run_case": _target})
+
+    # 1. Legacy __getitem__ sequence of BaseModel on tool_calls detaches to plain dict -> PASS
+    seen_slices.clear()
+    mode_state["mode"] = "tool_calls_legacy_model"
+    rc = cli_main(
+        [
+            "eval",
+            "--vault",
+            str(vault),
+            "--target",
+            "_r5_b10_other_mod:run_case",
+            "--run-id",
+            "r5_b10_tool_legacy",
+        ]
+    )
+    capsys.readouterr()
+    report_data = json.loads(
+        (vault / "state" / "reports" / "r5_b10_tool_legacy.json").read_text(encoding="utf-8")
+    )
+    assert seen_slices == ["emea", "apac"]
+    assert rc == int(EvalExitCode.PASS)
+    assert report_data["passed"] == 6
+    assert report_data["failed"] == 0
+    assert report_data["errored"] == 0
+
+    # 2. Legacy __getitem__ sequence on audit_events detaches model -> fails invocation_id check
+    seen_slices.clear()
+    mode_state["mode"] = "audit_events_legacy_bad_inv"
+    rc = cli_main(
+        [
+            "eval",
+            "--vault",
+            str(vault),
+            "--target",
+            "_r5_b10_other_mod:run_case",
+            "--run-id",
+            "r5_b10_audit_legacy",
+        ]
+    )
+    capsys.readouterr()
+    report_data = json.loads(
+        (vault / "state" / "reports" / "r5_b10_audit_legacy.json").read_text(encoding="utf-8")
+    )
+    assert seen_slices == ["emea", "apac"]
+    assert rc == int(EvalExitCode.ERROR)
+    assert report_data["passed"] == 3
+    assert report_data["failed"] == 0
+    assert report_data["errored"] == 1
+    err_rows = [r for r in report_data["results"] if r["verdict"] == "ERROR"]
+    assert len(err_rows) == 1
+    assert err_rows[0]["check_id"] == "target_execution"
+    assert "value_error" in err_rows[0]["message"]
+
+    # 3. Unordered set/frozenset of BaseModel on tool_calls/audit_events still fail closed
+    for mode in ("tool_calls_set_model", "audit_events_frozenset_model"):
+        seen_slices.clear()
+        mode_state["mode"] = mode
+        run_id = f"r5_b10_{mode}"
+        rc = cli_main(
+            [
+                "eval",
+                "--vault",
+                str(vault),
+                "--target",
+                "_r5_b10_other_mod:run_case",
+                "--run-id",
+                run_id,
+            ]
+        )
+        stderr_text = capsys.readouterr().err
+        report_raw = (vault / "state" / "reports" / f"{run_id}.json").read_text(encoding="utf-8")
+        report_data = json.loads(report_raw)
+        assert seen_slices == ["emea", "apac"], mode
+        assert rc == int(EvalExitCode.ERROR), mode
+        assert report_data["passed"] == 3
+        assert report_data["failed"] == 0
+        assert report_data["errored"] == 1
+        err_rows = [r for r in report_data["results"] if r["verdict"] == "ERROR"]
+        assert len(err_rows) == 1
+        assert err_rows[0]["check_id"] == "target_execution"
+        assert "non-hashable detached elements" in err_rows[0]["message"]
+        assert "fixture_only_" not in stderr_text
+        assert "fixture_only_" not in report_raw
+
+    # 4. Hostile __getitem__ raising RuntimeError or KeyError becomes safe per-slice ERROR
+    for mode, secret in (
+        ("hostile_runtime", hostile_runtime_token),
+        ("hostile_key", hostile_key_token),
+    ):
+        seen_slices.clear()
+        mode_state["mode"] = mode
+        run_id = f"r5_b10_{mode}"
+        rc = cli_main(
+            [
+                "eval",
+                "--vault",
+                str(vault),
+                "--target",
+                "_r5_b10_other_mod:run_case",
+                "--run-id",
+                run_id,
+            ]
+        )
+        stderr_text = capsys.readouterr().err
+        report_raw = (vault / "state" / "reports" / f"{run_id}.json").read_text(encoding="utf-8")
+        report_data = json.loads(report_raw)
+        assert seen_slices == ["emea", "apac"], mode
+        assert rc == int(EvalExitCode.ERROR), mode
+        assert report_data["passed"] == 3
+        assert report_data["failed"] == 0
+        assert report_data["errored"] == 1
+        err_rows = [r for r in report_data["results"] if r["verdict"] == "ERROR"]
+        assert len(err_rows) == 1
+        assert err_rows[0]["check_id"] == "target_execution"
+        assert err_rows[0]["eval_id"] == "card_m6_rev__emea"
+        assert secret not in stderr_text
+        assert secret not in report_raw
+        assert "[REDACTED]" in err_rows[0]["message"]
+
+    # 5. Verify custom runtime extra_denylist redacts hostile __getitem__ via run_target_eval
+    from guidevault.compiler import load_checks_spec
+
+    mode_state["mode"] = "hostile_runtime"
+    seen_slices.clear()
+    checks = load_checks_spec(vault, "card_m6_rev")
+    rt = GuidanceRuntime(vault, extra_denylist=["fixture_only_hostile"])
+    records, errs = run_target_eval(vault, "_r5_b10_other_mod:run_case", [checks], runtime=rt)
+    assert seen_slices == ["emea", "apac"]
+    assert "card_m6_rev__apac" in records
+    assert len(errs) == 1
+    assert errs[0].check_id == "target_execution"
+    assert "fixture_only_hostile" not in errs[0].message
+    assert hostile_runtime_token not in errs[0].message

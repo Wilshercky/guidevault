@@ -9,7 +9,7 @@ import importlib
 import inspect
 import json
 import types
-from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal, Union, cast, get_args, get_origin
@@ -275,6 +275,24 @@ def _sequence_model_annotation(annotation: Any) -> type[BaseModel] | None:
     return None
 
 
+def _is_sequence_annotation(annotation: Any) -> bool:
+    """Return True when annotation denotes a tuple, list, or Sequence field."""
+    unwrapped = _unwrap_optional_and_annotated(annotation)
+    return unwrapped in (tuple, list, Sequence) or get_origin(unwrapped) in (
+        tuple,
+        list,
+        Sequence,
+    )
+
+
+def _try_iter(val: Any) -> Iterator[Any] | None:
+    """Return iter(val) (including legacy __getitem__ sequences) or None if not iterable."""
+    try:
+        return iter(val)
+    except TypeError:
+        return None
+
+
 def _extract_model_raw_mapping(val: BaseModel) -> dict[str, Any]:
     """Extract declared fields, non-internal vars(val) entries, and __pydantic_extra__."""
     raw: dict[str, Any] = {}
@@ -309,18 +327,22 @@ def _detach_for_model(value: Any, model_cls: type[BaseModel]) -> Any:
         field_info = model_fields.get(raw_key) if isinstance(raw_key, str) else None
         if field_info is not None and field_info.annotation is not None:
             seq_model = _sequence_model_annotation(field_info.annotation)
-            if (
-                seq_model is not None
-                and isinstance(field_val, Iterable)
-                and not isinstance(
-                    field_val,
-                    (str, bytes, bytearray, memoryview, Mapping, BaseModel),
-                )
+            if seq_model is not None and not isinstance(
+                field_val,
+                (str, bytes, bytearray, memoryview, Mapping, BaseModel),
             ):
-                detached[key] = tuple(
-                    _detach_for_model(elem, seq_model) for elem in cast(Iterable[Any], field_val)
-                )
-                continue
+                iterator = _try_iter(field_val)
+                if iterator is not None:
+                    detached[key] = tuple(_detach_for_model(elem, seq_model) for elem in iterator)
+                    continue
+            if _is_sequence_annotation(field_info.annotation) and not isinstance(
+                field_val,
+                (str, bytes, bytearray, memoryview, Mapping, BaseModel, set, frozenset),
+            ):
+                iterator = _try_iter(field_val)
+                if iterator is not None:
+                    detached[key] = tuple(_detach_value(elem) for elem in iterator)
+                    continue
             single_model = _single_model_annotation(field_info.annotation)
             if single_model is not None and field_val is not None:
                 detached[key] = _detach_for_model(field_val, single_model)
